@@ -30,7 +30,7 @@ from aiter.test_common import checkAllclose
 # The gfx1250 Triton decode launch comes from the tuned tables: the attn_decode_2h
 # producer and the attn_3d launch keys in _DECODE_STEER_KEYS. Tests steer them per call
 # by overriding what the tables say; None keeps the table's own value.
-_DECODE_STEER_KEYS = {"KV_HEAD_FIRST": "kv_head_first"}
+_DECODE_STEER_KEYS = {"KV_HEAD_FIRST": "kv_head_first", "HOIST_KV_ADDR": "hoist"}
 _DECODE_STEER = {"two_heads": None, **{n: None for n in _DECODE_STEER_KEYS.values()}}
 
 
@@ -502,7 +502,7 @@ def test_triton_unified_attn_decode_kv_head_first(
         v_descale=v_descale,
         sinks=sinks,
     )
-    _steer_decode(monkeypatch, two_heads=False, kv_head_first=False)
+    _steer_decode(monkeypatch, two_heads=False, kv_head_first=False, hoist=False)
     unified_attention(out=output, **kwargs)
     reordered = torch.empty_like(output)
     _steer_decode(monkeypatch, kv_head_first=True)
@@ -673,6 +673,119 @@ def test_unified_attn_decode_two_heads(
         _steer_decode(monkeypatch, two_heads=False)
         unified_attention(out=reference, **kwargs)
         _steer_decode(monkeypatch, two_heads=True)
+        torch.cuda.synchronize()
+        assert torch.isfinite(graph_out[:live]).all(), step
+        torch.testing.assert_close(graph_out[:live], reference[:live], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("num_heads", [(32, 4), (64, 8)])
+@pytest.mark.parametrize(
+    "batch_size, max_kv_len", [(8, 65537), (8, 1025), (44, 4097), (168, 513), (168, 33000)]
+)
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("kv_head_first", [False, True])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_hoist_kv_addr(
+    num_heads, batch_size, max_kv_len, use_sinks, kv_head_first, q_fp8, monkeypatch
+):
+    """HOIST_KV_ADDR: same stored output bits as the default Triton 3D decode."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    # unequal lengths: page multiples, page + 1, one token, and two empty trailing slots
+    seq_lens = [
+        (1, max(1, max_kv_len - (i % 7) * 63 - (i % 3))) for i in range(batch_size)
+    ]
+    # row 0 keeps max_kv_len; rows 1-3: exactly one page, one page + 1, one token
+    seq_lens[1:4] = [(1, 64), (1, 65), (1, 1)]
+    seq_lens += [(0, 0), (0, 0)]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=len(seq_lens) * triton.cdiv(max_kv_len, 64),
+        block_size=64,
+        head_size=64,
+        num_heads=num_heads,
+        # FP8 Q: fp8 Q with a scalar q_descale, FP8 QK and PV
+        q_dtype=e4m3_dtype if q_fp8 else torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+    )
+    assert block_tables.shape == (len(seq_lens), triton.cdiv(max_kv_len, 64))
+    assert ((block_tables >= 0) & (block_tables < key_cache.shape[0])).all()
+    kwargs = dict(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        sinks=sinks if use_sinks else None,
+    )
+    _steer_decode(monkeypatch, two_heads=False, kv_head_first=kv_head_first)
+    live = int(cu_query_lens[-1].item())
+    _steer_decode(monkeypatch, hoist=False)
+    unified_attention(out=output, **kwargs)
+    hoisted = torch.full_like(output, float("nan"))
+    _steer_decode(monkeypatch, hoist=True)
+    unified_attention(out=hoisted, **kwargs)
+    torch.cuda.synchronize()
+    assert torch.isfinite(hoisted[:live]).all()
+    torch.testing.assert_close(hoisted[:live], output[:live], rtol=0, atol=0)
+
+    assert int(kv_lens[1]) == 64 and int(kv_lens[2]) == 65 and int(kv_lens[3]) == 1
+
+    # inside a graph, replayed with new query values and with live lengths that move a
+    # partial last tile to a full one and back (captured grid/split metadata fixed)
+    graph_out = torch.empty_like(output)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        unified_attention(out=graph_out, **kwargs)
+    reference = torch.empty_like(output)
+    for step, (len1, len2) in enumerate(((64, 65), (65, 64), (64, 65))):
+        kv_lens[1] = len1
+        kv_lens[2] = len2
+        if q_fp8:  # flip the sign bit: fp8 tensors have no neg_
+            query.view(torch.uint8).bitwise_xor_(0x80)
+        else:
+            query.neg_()
+        graph_out.fill_(float("nan"))
+        g.replay()
+        _steer_decode(monkeypatch, hoist=False)
+        unified_attention(out=reference, **kwargs)
+        _steer_decode(monkeypatch, hoist=True)
         torch.cuda.synchronize()
         assert torch.isfinite(graph_out[:live]).all(), step
         torch.testing.assert_close(graph_out[:live], reference[:live], rtol=0, atol=0)
