@@ -1189,9 +1189,16 @@ def _unified_attention_3d_triton(
     else:
         total_num_q_blocks = params.num_tokens // config["BLOCK_Q"] + params.num_seqs
 
-    kernel_unified_attention_3d[
-        (total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)
-    ](
+    # KV_HEAD_FIRST (an attn_3d table key, not kernel tuning) puts the KV head on grid
+    # axis 0 for decode: adjacent heads of one sequence run together, as the 2D grid
+    # already orders them. Every stored bit is unchanged; an entry without it gets the
+    # default grid.
+    kv_head_first = config.pop("KV_HEAD_FIRST", False) and params.all_decode
+    grid = (total_num_q_blocks, params.num_kv_heads, NUM_SEGMENTS)
+    if kv_head_first:
+        grid = (params.num_kv_heads, total_num_q_blocks, NUM_SEGMENTS)
+
+    kernel_unified_attention_3d[grid](
         segm_output_ptr=segm_output,
         segm_max_ptr=segm_max,
         segm_expsum_ptr=segm_expsum,
@@ -1245,6 +1252,7 @@ def _unified_attention_3d_triton(
         IS_Q_FP8=(params.q_dtype == e4m3_dtype),
         IS_KV_FP8=(params.kv_cache_dtype == e4m3_dtype),
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
+        KV_HEAD_FIRST=kv_head_first,
         TILE_SIZE=TILE_SIZE,
         **config,
         enable_fp_fusion=True,
