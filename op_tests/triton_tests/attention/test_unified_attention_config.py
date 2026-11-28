@@ -111,6 +111,9 @@ class TestGfx1250Ua3dPlainDecode(unittest.TestCase):
     def test_kv_head_first_only_on_fp8_kv_decode_rows(self):
         self._assert_fp8_kv_decode_key("KV_HEAD_FIRST")
 
+    def test_hoist_kv_addr_only_on_fp8_kv_decode_rows(self):
+        self._assert_fp8_kv_decode_key("HOIST_KV_ADDR")
+
     def test_fp16_decode_shares_the_bf16_entry(self):
         params = _params(FP16, FP16)
         key = "D_LEQ_64.DT_bf16_bf16.Q_LEQ_1"

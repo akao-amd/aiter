@@ -339,6 +339,12 @@ them gets the default.
   `(kv_heads, q_blocks, segments)` instead of `(q_blocks, kv_heads, segments)`.
   Other launches ignore it. gfx1250 sets it on the head-dim <= 64 fp8-KV decode
   rows (`D_LEQ_64.DT_{bf16,fp8}_fp8.Q_LEQ_1`).
+- `HOIST_KV_ADDR: true` computes the in-page K/V offsets once, outside the KV
+  loop, and skips the causal mask on tiles wholly below `seq_len`. The wrapper
+  uses it only for all-decode launches with a plain (not shuffled) NHD cache,
+  no sliding window, a tile equal to the page, and power-of-two head sizes.
+  Other launches ignore it. gfx1250 sets it on the same rows as
+  `KV_HEAD_FIRST`.
 
 ## Autotune
 
