@@ -22,8 +22,51 @@ from aiter.ops.triton.utils.shuffle import shuffle_scale_batched, shuffle_weight
 from aiter.ops.triton.utils.types import e4m3_dtype
 from aiter.ops.triton.utils.unified_attention_utils import (
     get_unified_attention_config,
+    has_unified_attention_config,
 )
 from aiter.test_common import checkAllclose
+
+
+# The gfx1250 Triton decode launch comes from the tuned tables: the attn_decode_2h
+# producer and the attn_3d launch keys in _DECODE_STEER_KEYS. Tests steer them per call
+# by overriding what the tables say; None keeps the table's own value.
+_DECODE_STEER_KEYS = {}
+_DECODE_STEER = {"two_heads": None, **{n: None for n in _DECODE_STEER_KEYS.values()}}
+
+
+def _steer_decode(monkeypatch, **choices):
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    for name, value in choices.items():
+        assert name in _DECODE_STEER, name
+        monkeypatch.setitem(_DECODE_STEER, name, value)
+
+    def has_config(op, backend="triton", arch=None):
+        if op == "attn_decode_2h" and _DECODE_STEER["two_heads"] is not None:
+            return _DECODE_STEER["two_heads"]
+        return has_unified_attention_config(op, backend=backend, arch=arch)
+
+    def config(op, params, backend="triton", arch=None):
+        c = get_unified_attention_config(op, params, backend=backend, arch=arch)
+        if op == "attn_3d" and backend == "triton":
+            for key, name in _DECODE_STEER_KEYS.items():
+                if _DECODE_STEER[name] is not None:
+                    c[key] = _DECODE_STEER[name]
+        return c
+
+    monkeypatch.setattr(ua, "has_unified_attention_config", has_config)
+    monkeypatch.setattr(ua, "get_unified_attention_config", config)
+    if _DECODE_STEER["two_heads"] is not None:
+        # A steered producer choice holds whatever AITER_UA_DECODE_2H the process
+        # started with: the producer table captured the switch at import.
+        monkeypatch.setattr(
+            ua,
+            "_TRITON_SPLIT_DECODE_PRODUCERS",
+            tuple(
+                (sec, True if sec == "attn_decode_2h" else on, sup, launch)
+                for sec, on, sup, launch in ua._TRITON_SPLIT_DECODE_PRODUCERS
+            ),
+        )
 from op_tests.triton_tests.quant.test_quant_mxfp4 import (
     torch_dynamic_mxfp4_quant,
 )
@@ -389,6 +432,173 @@ def ref_paged_attn(
         out = out / output_scale
 
     return out.to(out_dtype)
+
+
+def test_unified_attn_decode_two_heads_gate(monkeypatch):
+    """The two-heads producer takes only what its kernel reads (64 stored Q values a head,
+    not packed NVFP4 Q; GQA 8 with an even KV head count; split KV), and only on an arch
+    whose triton table has an attn_decode_2h section."""
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    class Meta:
+        """Shape/dtype/stride metadata only: the gate reads no tensor data."""
+
+        def __init__(self, shape, dtype):
+            self.shape = torch.Size(shape)
+            self.dtype = dtype
+            st, acc = [], 1
+            for n in reversed(shape):
+                st.append(acc)
+                acc *= n
+            self._strides = tuple(reversed(st))
+
+        def stride(self, dim):
+            return self._strides[dim]
+
+    def params(q, hq=32, hkv=4):
+        kv = Meta((16, 64, hkv, 64), e4m3_dtype)
+        return SimpleNamespace(
+            all_decode=True, shuffled_kv_cache=False, sliding_window=-1, softcap=0,
+            use_alibi_slopes=False, use_qq_bias=False, output_scale=None,
+            num_queries_per_kv=hq // hkv, num_kv_heads=hkv, num_query_heads=hq,
+            head_size=64, head_size_v=64, block_size=64,
+            kv_cache_dtype=e4m3_dtype, v_cache_dtype=e4m3_dtype,
+            q=q, q_dtype=q.dtype, k=kv, v=kv,
+        )
+
+    bf16_q = Meta((1, 32, 64), torch.bfloat16)
+    assert ua.decode_2h_supported(params(bf16_q), 64, 4)
+    assert ua.decode_2h_supported(params(Meta((1, 32, 64), e4m3_dtype)), 64, 4)
+    # packed NVFP4 Q: logical head 64 but 32 stored bytes a head
+    assert not ua.decode_2h_supported(params(Meta((1, 32, 32), torch.uint8)), 64, 4)
+    assert not ua.decode_2h_supported(params(bf16_q), 64, 1)  # single segment
+    assert not ua.decode_2h_supported(params(Meta((1, 24, 64), torch.bfloat16), 24, 3), 64, 4)
+    # the arch opts in through its table: with no attn_decode_2h section, the 3D producer
+    _steer_decode(monkeypatch, two_heads=True)
+    assert ua._select_triton_split_decode(params(bf16_q), 64, 4) is ua._unified_attention_decode_2h
+    _steer_decode(monkeypatch, two_heads=False)
+    assert ua._select_triton_split_decode(params(bf16_q), 64, 4) is ua._unified_attention_3d_triton
+    # the kill switch (AITER_UA_DECODE_2H=0, captured in the producer table at import)
+    # wins over the table section
+    _steer_decode(monkeypatch, two_heads=True)
+    producers = tuple(
+        (sec, False, sup, launch) for sec, _, sup, launch in ua._TRITON_SPLIT_DECODE_PRODUCERS
+    )
+    monkeypatch.setattr(ua, "_TRITON_SPLIT_DECODE_PRODUCERS", producers)
+    assert ua._select_triton_split_decode(params(bf16_q), 64, 4) is ua._unified_attention_3d_triton
+    # the shipped tables: gfx1250 has the section, gfx950 does not
+    assert has_unified_attention_config("attn_decode_2h", backend="triton", arch="gfx1250")
+    assert not has_unified_attention_config("attn_decode_2h", backend="triton", arch="gfx950")
+
+
+@pytest.mark.parametrize("num_heads", [(32, 4), (64, 8)])
+@pytest.mark.parametrize(
+    "batch_size, max_kv_len", [(8, 65537), (8, 1025), (44, 4097), (168, 513), (168, 33000)]
+)
+@pytest.mark.parametrize("use_sinks", [False, True])
+@pytest.mark.parametrize("q_fp8", [False, True])
+@torch.inference_mode()
+def test_unified_attn_decode_two_heads(
+    num_heads, batch_size, max_kv_len, use_sinks, q_fp8, monkeypatch
+):
+    """attn_decode_2h: the two-KV-heads producer matches the default 3D decode."""
+    if DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 Triton decode")
+    import aiter.ops.triton.attention.unified_attention as ua
+
+    seq_lens = [
+        (1, max(1, max_kv_len - (i % 7) * 63 - (i % 3))) for i in range(batch_size)
+    ]
+    seq_lens[1:4] = [(1, 64), (1, 65), (1, 1)]
+    seq_lens += [(0, 0), (0, 0)]
+    (
+        query,
+        key_cache,
+        value_cache,
+        _,
+        _,
+        sinks,
+        output,
+        cu_query_lens,
+        kv_lens,
+        max_query_len,
+        max_kv_len,
+        scale,
+        window_size,
+        block_tables,
+        _,
+        _,
+        q_descale,
+        k_descale,
+        v_descale,
+        _,
+    ) = generate_data(
+        seq_lens=seq_lens,
+        num_blocks=len(seq_lens) * triton.cdiv(max_kv_len, 64),
+        block_size=64,
+        head_size=64,
+        num_heads=num_heads,
+        q_dtype=e4m3_dtype if q_fp8 else torch.bfloat16,
+        kv_dtype=e4m3_dtype,
+        out_dtype=torch.bfloat16,
+        device="cuda",
+    )
+    assert block_tables.shape == (len(seq_lens), triton.cdiv(max_kv_len, 64))
+    assert ((block_tables >= 0) & (block_tables < key_cache.shape[0])).all()
+    kwargs = dict(
+        q=query,
+        k=key_cache,
+        v=value_cache,
+        cu_seqlens_q=cu_query_lens,
+        seqused_k=kv_lens,
+        max_seqlen_q=max_query_len,
+        max_seqlen_k=max_kv_len,
+        softmax_scale=scale,
+        causal=True,
+        window_size=window_size,
+        block_table=block_tables,
+        softcap=0,
+        q_descale=q_descale,
+        k_descale=k_descale,
+        v_descale=v_descale,
+        sinks=sinks if use_sinks else None,
+    )
+    live = int(cu_query_lens[-1].item())
+
+    def both(out_ref, out_new):
+        _steer_decode(monkeypatch, two_heads=False)
+        unified_attention(out=out_ref, **kwargs)
+        _steer_decode(monkeypatch, two_heads=True)
+        unified_attention(out=out_new, **kwargs)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out_new[:live]).all()
+        torch.testing.assert_close(out_new[:live], out_ref[:live], rtol=0, atol=0)
+
+    two = torch.full_like(output, float("nan"))
+    both(output, two)
+
+    # captured with the two-heads producer, replayed with new Q and lengths moving 64 <-> 65
+    _steer_decode(monkeypatch, two_heads=True)
+    graph_out = torch.empty_like(output)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        unified_attention(out=graph_out, **kwargs)
+    reference = torch.empty_like(output)
+    for step, (len1, len2) in enumerate(((64, 65), (65, 64), (64, 65))):
+        kv_lens[1] = len1
+        kv_lens[2] = len2
+        if q_fp8:
+            query.view(torch.uint8).bitwise_xor_(0x80)
+        else:
+            query.neg_()
+        graph_out.fill_(float("nan"))
+        g.replay()
+        _steer_decode(monkeypatch, two_heads=False)
+        unified_attention(out=reference, **kwargs)
+        _steer_decode(monkeypatch, two_heads=True)
+        torch.cuda.synchronize()
+        assert torch.isfinite(graph_out[:live]).all(), step
+        torch.testing.assert_close(graph_out[:live], reference[:live], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
