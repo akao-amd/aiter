@@ -923,6 +923,19 @@
         "num_warps": 4,
         "persistent_iters": 1
     },
+    "bm16_n3072_k2944_xlarge": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "up_row_tiles": {
+            "factor": 2,
+            "block_n": 128,
+            "block_k": 128,
+            "num_buffers": 3
+        }
+    },
     "bm64_any": {
         "block_n": 256,
         "block_k": 256,
