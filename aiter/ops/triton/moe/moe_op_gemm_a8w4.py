@@ -2,6 +2,7 @@
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/triton_kernels/matmul_ogs.py
 
 import itertools
+import os
 
 import torch
 import triton
@@ -32,6 +33,8 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
+
+_32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -333,6 +336,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         "num_ctas": num_ctas,
         "ctas_per_cga": ctas_per_cga,
     }
+    if "up_row_tiles" in cfg:
+        ret["up_row_tiles"] = cfg["up_row_tiles"]
     return ret
 
 
@@ -470,6 +475,42 @@ def moe_gemm_a8w4(
         reduction_n_matmul = 1
         apply_swiglu_reduction = False
         reduction_n_reduction = 1
+    # Pair BM16 routing blocks only for the measured c168 TP2 up projection.
+    row_tile_factor = 1
+    if (
+        _32K_MOE_UP_ROW_TILES
+        and use_gluon
+        and block_m == 16
+        and config["persistent_iters"] <= 1
+        and M == 672
+        and N == 3072
+        and K == 2944
+        and apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["num_ctas"] == 1
+        and config["split_k"] == 1
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and ep_scatter is None
+        and gate_valid is None
+        and not x_has_mx
+        and gather_indx is None
+        and x_static_scale is not None
+        and quant_static_scale is not None
+        and "up_row_tiles" in config
+    ):
+        up_tiles = config["up_row_tiles"]
+        row_tile_factor = up_tiles["factor"]
+        config = dict(config)
+        config.update(
+            block_n=up_tiles["block_n"],
+            block_k=up_tiles["block_k"],
+            num_buffers=min(
+                up_tiles["num_buffers"], triton.cdiv(K, up_tiles["block_k"])
+            ),
+        )
     # allocate output memory. With out_mx_quant=True, the kernel writes fp8 e4m3
     # into y; otherwise the requested out_dtype (bf16).
     if out_mx_quant:
@@ -669,7 +710,7 @@ def moe_gemm_a8w4(
             reduction_n_matmul,
             swiglu_add_residual,
             routing_data.n_expts_act,
-            config["block_m"],
+            config["block_m"] * row_tile_factor,
             config["block_n"],
             config["block_k"],
             XCD_SWIZZLE=config["xcd_swizzle"],
@@ -688,6 +729,7 @@ def moe_gemm_a8w4(
             DstRow=dst_row,
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+            ROW_TILE_FACTOR=row_tile_factor,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(

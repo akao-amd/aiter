@@ -33,7 +33,7 @@ _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
 )
 
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(
-    "_moe_gemm_a8w4_decode", _MOE_GEMM_A8W4_REPR_KEYS
+    "_moe_gemm_a8w4_decode", _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR"]
 )
 
 # The persistent decode kernel has no EP_SCATTER epilogue (its writeback sits
@@ -965,6 +965,7 @@ def _moe_gemm_a8w4_decode(
     EP_SCATTER: gl.constexpr = False,
     # Row extent of the combine window, so an out-of-range index is droppable.
     Y_ROWS=0,
+    ROW_TILE_FACTOR: gl.constexpr = 1,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1012,6 +1013,14 @@ def _moe_gemm_a8w4_decode(
         return
     expt_id = expt_data & 0x0000FFFF
     block_id = expt_data >> 16
+    gl.static_assert(ROW_TILE_FACTOR > 0)
+    gl.static_assert(BLOCK_M % ROW_TILE_FACTOR == 0)
+    if ROW_TILE_FACTOR > 1:
+        gl.static_assert(BLOCK_M // ROW_TILE_FACTOR == 16)
+        # The routing map stays in BM16 units. One larger tile owns each group.
+        if block_id % ROW_TILE_FACTOR != 0:
+            return
+        block_id = block_id // ROW_TILE_FACTOR
     M = gl.load(ExptHist + expt_id)
     start_m = gl.load(ExptOffs + expt_id)
     # expt_id, block_id = expt_id.to(index_type), block_id.to(index_type)
