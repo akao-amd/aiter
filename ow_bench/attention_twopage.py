@@ -58,7 +58,20 @@ def choices(point):
     ]
 
 
-def make_edge_case(*args, **kwargs):
+def publish_edge_pages(call, lengths, mappings):
+    """Restore live mappings before publishing lengths; poison absent entries."""
+    table = call["block_table"]
+    page_size = call["k"].shape[1]
+    counts = torch.tensor(lengths, dtype=torch.int64, device=table.device)
+    counts = triton.cdiv(counts, page_size)
+    active = (
+        torch.arange(table.shape[1], device=table.device)[None, :] < counts[:, None]
+    )
+    table[: len(lengths)].copy_(torch.where(active, mappings[: len(lengths)], -1))
+    table[len(lengths) :].fill_(-1)
+
+
+def make_edge_case(*args, page_mappings=None, **kwargs):
     """Poison absent pages and cross odd page counts during captured replay."""
     call, lengths = make_large_case(*args, **kwargs)
     if not kwargs.get("edges"):
@@ -75,15 +88,24 @@ def make_edge_case(*args, **kwargs):
     for name in ("k", "v"):
         call[name][replacement].copy_(call[name][0])
         call[name][0].view(torch.uint8).fill_(0x7F)
-    for sequence, length in enumerate(lengths):
-        table[sequence, triton.cdiv(length, 64) :].fill_(-1)
-    table[len(lengths) :].fill_(-1)
+    mappings = table.clone()
+    if page_mappings is not None:
+        page_mappings["table"] = mappings
+    publish_edge_pages(call, lengths, mappings)
     return call, lengths
 
 
 def edge_correctness(ua, row, fp8, ref_paged_attn, *, use_sinks=True):
     row = dict(row, poison_partials=True)
-    with patch.object(sweep, "make_case", make_edge_case), patch.object(
+    page_mappings = {}
+
+    def make_case(*args, **kwargs):
+        return make_edge_case(*args, page_mappings=page_mappings, **kwargs)
+
+    def prepare_replay(call, lengths):
+        publish_edge_pages(call, lengths, page_mappings["table"])
+
+    with patch.object(sweep, "make_case", make_case), patch.object(
         sweep, "steer", steer
     ):
         result = graph_correctness(
@@ -94,6 +116,7 @@ def edge_correctness(ua, row, fp8, ref_paged_attn, *, use_sinks=True):
             use_sinks=use_sinks,
             padded_slots=160,
             seq_lens_dtype=torch.int64,
+            prepare_replay=prepare_replay,
         )
     result.update(
         absent_page_table_sentinel=-1,

@@ -123,6 +123,70 @@ def test_other_arch_and_single_segment_keep_stock_tile(monkeypatch):
     assert not ua._gfx1250_decode_twopage(params(), 1)
 
 
+def test_replay_restores_live_pages_and_rejects_unprovisioned_growth(monkeypatch):
+    from ow_bench import attention_twopage as bench
+
+    def make_cpu_case(*args, **kwargs):
+        table = torch.arange(168 * 33, dtype=torch.int32, device="cpu").reshape(168, 33)
+        cache = torch.empty((6000, 64, 4, 64), dtype=e4m3_dtype, device="meta")
+        return dict(
+            q=torch.empty((8, 32, 64), dtype=e4m3_dtype, device="cpu"),
+            out=torch.empty((8, 32, 64), dtype=torch.bfloat16, device="cpu"),
+            k=cache,
+            v=cache,
+            block_table=table,
+            seqused_k=torch.zeros(168, dtype=torch.int64, device="cpu"),
+        ), [2049, 65, 64, 1, 129, 128, 7, 1024]
+
+    monkeypatch.setattr(bench, "make_large_case", make_cpu_case)
+    mappings = {}
+    call, lengths = bench.make_edge_case(
+        8, 2049, e4m3_dtype, edges=True, page_mappings=mappings
+    )
+    bench.sweep.validate_edge_pages(call, lengths)
+    assert int(call["block_table"][1, 1]) == -1
+    lengths[1], lengths[2] = 65, 64
+    call["seqused_k"][1:3] = torch.tensor([65, 64], device="cpu")
+    with pytest.raises(AssertionError, match="unprovisioned live KV page"):
+        bench.sweep.validate_edge_pages(call, lengths)
+    bench.publish_edge_pages(call, lengths, mappings["table"])
+    bench.sweep.validate_edge_pages(call, lengths)
+    assert int(call["block_table"][1, 1]) == int(mappings["table"][1, 1])
+    assert int(call["block_table"][2, 1]) == -1
+    assert torch.all(call["block_table"][8:] == -1)
+    call["block_table"][1, 1] = call["k"].shape[0]
+    with pytest.raises(AssertionError, match="unprovisioned live KV page"):
+        bench.sweep.validate_edge_pages(call, lengths)
+
+    observed = []
+
+    def checked_phase(ua, row, call, lengths, reference, phase, launch, configs=None):
+        bench.sweep.validate_edge_pages(call, lengths)
+        observed.append((phase, tuple(lengths[1:3])))
+        launch()
+        return dict(status="pass")
+
+    monkeypatch.setattr(bench.sweep, "edge_phase", checked_phase)
+    monkeypatch.setattr(
+        bench.sweep,
+        "capture",
+        lambda call, warmup: (SimpleNamespace(replay=lambda: None), None),
+    )
+    monkeypatch.setattr(bench, "steer", lambda *args: nullcontext())
+    result = bench.edge_correctness(
+        SimpleNamespace(unified_attention=lambda **kwargs: kwargs["out"]),
+        dict(name="cpu-fixture", producer="default"),
+        e4m3_dtype,
+        None,
+    )
+    assert result["status"] == "pass"
+    assert observed == [
+        ("eager_combined", (63, 65)),
+        ("replay_tails_64_65_q_sign_flip", (64, 65)),
+        ("replay_tails_65_64_q_sign_flip", (65, 64)),
+    ]
+
+
 @pytest.mark.parametrize(
     "slots,live,capacity,segments", [(168, 168, 32768, 4), (48, 44, 131072, 8)]
 )

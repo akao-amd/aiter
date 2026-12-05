@@ -356,6 +356,30 @@ def comparison(actual, expected, *, atol=1.5e-2, rtol=1e-2):
     return record
 
 
+def validate_edge_pages(kwargs, lengths):
+    """Reject unprovisioned live pages before correctness launches or replay."""
+    table = kwargs["block_table"]
+    published = kwargs["seqused_k"].tolist()
+    assert published == list(lengths) + [0] * (len(published) - len(lengths)), (
+        "edge length metadata mismatch",
+        published,
+        lengths,
+    )
+    assert len(lengths) == kwargs["q"].shape[0] == kwargs["out"].shape[0]
+    for sequence, length in enumerate(lengths):
+        page_count = triton.cdiv(length, kwargs["k"].shape[1])
+        assert 0 < page_count <= table.shape[1], (sequence, length, table.shape)
+        ids = table[sequence, :page_count].tolist()
+        for cache in ("k", "v"):
+            assert all(0 <= page < kwargs[cache].shape[0] for page in ids), (
+                "unprovisioned live KV page",
+                sequence,
+                length,
+                cache,
+                ids,
+            )
+
+
 def edge_phase(
     ua, row, kwargs, lengths, ref_paged_attn, phase, launch, replay_configs=None
 ):
@@ -372,6 +396,7 @@ def edge_phase(
         ),
         flush=True,
     )
+    validate_edge_pages(kwargs, lengths)
     stock = torch.empty_like(kwargs["out"])
     stock_configs, candidate_configs = {}, {}
     with steer(ua, {"name": "stock", "producer": "default"}, stock_configs):
@@ -450,6 +475,7 @@ def graph_correctness(
     use_sinks=True,
     padded_slots=2,
     seq_lens_dtype=torch.int32,
+    prepare_replay=None,
 ):
     kwargs, lengths = make_case(
         8,
@@ -476,6 +502,8 @@ def graph_correctness(
         graph, buffers = capture(lambda: ua.unified_attention(**kwargs), 3)
     for length1, length2 in ((64, 65), (65, 64)):
         lengths[1], lengths[2] = length1, length2
+        if prepare_replay is not None:
+            prepare_replay(kwargs, lengths)
         kwargs["seqused_k"][1] = length1
         kwargs["seqused_k"][2] = length2
         kwargs["q"].view(torch.uint8).bitwise_xor_(0x80)
