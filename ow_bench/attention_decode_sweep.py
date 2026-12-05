@@ -247,6 +247,8 @@ def check(actual, expected, *, atol=1.5e-2, rtol=1e-2, max_relative_rms=None):
     torch.testing.assert_close(actual_f, expected_f, atol=atol, rtol=rtol)
     if max_relative_rms is not None:
         stats["max_relative_rms"] = max_relative_rms
+        if not stats["relative_rms"] <= max_relative_rms:
+            stats["status"] = "fail"
         assert stats["relative_rms"] <= max_relative_rms, stats
     return stats
 
@@ -446,7 +448,8 @@ def edge_phase(
         candidate_matched = reference_fp8_p(
             kwargs,
             lengths,
-            candidate_launch["NUM_SEGMENTS_PER_SEQ"],
+            candidate_launch["NUM_SEGMENTS_PER_SEQ"]
+            * candidate_launch.get("INTERNAL_SEGMENTS", 1),
             candidate_launch["TILE_SIZE"],
         )
         gates["candidate_vs_fp8_p"] = comparison(kwargs["out"], candidate_matched)

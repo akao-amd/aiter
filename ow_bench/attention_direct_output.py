@@ -1,4 +1,4 @@
-"""BRIEF.md v1 + Amendment1: direct BF16 output from one decode producer in repeated A/B/A.
+"""BRIEF.md v1 + Amendment1: stock-split2-preserving direct BF16 output in repeated A/B/A.
 
 Controller schedules an exclusive 1x lane. All kernels compile and pass checks
 before timing. Epoch bounds permit per-block power/clock alignment.
@@ -141,6 +141,7 @@ class LaunchAudit:
             keys = (
                 "TILE_SIZE",
                 "OUTPUT_DIRECT",
+                "INTERNAL_SEGMENTS",
                 "NUM_OUTPUT_TOKENS",
                 "output_stride_0",
                 "output_stride_1",
@@ -179,6 +180,7 @@ class LaunchAudit:
                 and kwargs["seq_lens_ptr"].numel() == 168
             )
             assert actual["OUTPUT_DIRECT"] == direct, actual
+            assert actual["INTERNAL_SEGMENTS"] == (2 if direct else 1), actual
             if direct:
                 assert actual["NUM_SEGMENTS_PER_SEQ"] == 1, actual
                 assert (
@@ -288,6 +290,7 @@ def assert_launch(stock_segments, row, observed):
     assert actual["NUM_SEGMENTS_PER_SEQ"] == split, observed
     assert actual["TILE_SIZE"] == 64, observed
     assert actual["OUTPUT_DIRECT"] == direct, observed
+    assert actual["INTERNAL_SEGMENTS"] == (2 if direct else 1), observed
     assert actual["num_stages"] == observed[section]["num_stages"], observed
     if direct:
         assert "harness:merge_launch" not in observed, observed
@@ -364,8 +367,9 @@ def main():
         brief="v1",
         amendment=1,
         kind="attention_direct_output",
-        base="B7/base1205",
-        baseline_aiter="723382c9dfb58d8d28e5420624ed14accf995b2d",
+        base="B8/base1205",
+        baseline_aiter="284f354d380744cb628b42c8f68e1871acb7393d",
+        direct_internal_segments=2,
         primary_direct=True,
         primary_split=2,
         triton=triton.__version__,

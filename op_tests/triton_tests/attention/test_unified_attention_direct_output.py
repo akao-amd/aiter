@@ -76,14 +76,14 @@ def test_default_off_and_supported_shape(monkeypatch):
     monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
     monkeypatch.setattr(ua, "_UA_PRIMARY_DECODE_DIRECT", False)
     assert not ua._gfx1250_primary_decode_direct(
-        params(), "gluon", ua._unified_attention_decode_2h, 64, 4
+        params(), "gluon", ua._unified_attention_decode_2h, 64, 2
     )
     enable(monkeypatch)
     for slots, capacity in ((168, 32768), (48, 131072), (8, 1048576)):
         p = params()
         p.num_seqs, p.max_seqlen_k = slots, capacity
         assert ua._gfx1250_primary_decode_direct(
-            p, "gluon", ua._unified_attention_decode_2h, 64, 4
+            p, "gluon", ua._unified_attention_decode_2h, 64, 2
         ) == (slots == 168)
 
 
@@ -114,7 +114,7 @@ def test_unsupported_calls_keep_stock_tile(monkeypatch, field, value):
     p = params()
     setattr(p, field, value)
     assert not ua._gfx1250_primary_decode_direct(
-        p, "gluon", ua._unified_attention_decode_2h, 64, 4
+        p, "gluon", ua._unified_attention_decode_2h, 64, 2
     )
 
 
@@ -129,7 +129,7 @@ def test_unsupported_strides_keep_stock_tile(monkeypatch, cache, dim):
     strides[dim] *= 2
     tensor.strides = tuple(strides)
     assert not ua._gfx1250_primary_decode_direct(
-        p, "gluon", ua._unified_attention_decode_2h, 64, 4
+        p, "gluon", ua._unified_attention_decode_2h, 64, 2
     )
 
 
@@ -138,11 +138,14 @@ def test_other_arch_and_single_segment_keep_stock_tile(monkeypatch):
     for arch in ("gfx950", "gfx942", "gfx1250-strict"):
         monkeypatch.setattr(ua, "DEVICE_ARCH", arch)
         assert not ua._gfx1250_primary_decode_direct(
-            params(), "gluon", ua._unified_attention_decode_2h, 64, 4
+            params(), "gluon", ua._unified_attention_decode_2h, 64, 2
         )
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
     assert not ua._gfx1250_primary_decode_direct(
         params(), "gluon", ua._unified_attention_decode_2h, 64, 1
+    )
+    assert not ua._gfx1250_primary_decode_direct(
+        params(), "gluon", ua._unified_attention_decode_2h, 64, 4
     )
 
 
@@ -268,7 +271,7 @@ def test_public_wrapper_launch_keeps_wide_cache_addresses(
     monkeypatch.setattr(ua, "get_num_sms", lambda: 96)
     monkeypatch.setattr(ua, "_UA_PRIMARY_DECODE_DIRECT", enabled)
     seen = []
-    direct = enabled and slots == 168 and not partial_return
+    direct = enabled and primary_split and slots == 168 and not partial_return
     effective_segments = (
         1 if direct else (2 if primary_split and slots == 168 else segments)
     )
@@ -278,6 +281,7 @@ def test_public_wrapper_launch_keeps_wide_cache_addresses(
             def launch(**kwargs):
                 assert tuple(grid) == (2, slots, effective_segments)
                 assert kwargs["OUTPUT_DIRECT"] == direct
+                assert kwargs["INTERNAL_SEGMENTS"] == (2 if direct else 1)
                 assert kwargs["NUM_OUTPUT_TOKENS"] == (live if direct else 0)
                 assert kwargs["output_stride_0"] == (2048 if direct else 0)
                 assert kwargs["output_stride_1"] == (64 if direct else 0)
@@ -426,7 +430,7 @@ def test_backed_empty_rows_become_live_in_same_graph(seq_lens_dtype):
 
     def check_outputs():
         torch.cuda.synchronize()
-        reference = sweep.reference_fp8_p(call, lengths, 1, 64)
+        reference = sweep.reference_fp8_p(call, lengths, 2, 64)
         sweep.check(out[: len(lengths)], reference)
         assert torch.equal(out[len(lengths) :], torch.zeros_like(out[len(lengths) :]))
         assert torch.isfinite(out).all()
@@ -596,5 +600,58 @@ def test_served_rms_gate_catches_diffuse_error(offset, passes):
         result = check(actual, expected, max_relative_rms=0.02)
         assert result["relative_rms"] <= 0.02
     else:
-        with pytest.raises(AssertionError):
+        with pytest.raises(AssertionError, match="'status': 'fail'"):
             check(actual, expected, max_relative_rms=0.02)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="controller GPU request")
+@pytest.mark.parametrize("seq_lens_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("score_factor", [0.125, 4.0])
+@pytest.mark.parametrize("value_factor", [0.05, 1.0])
+def test_served_shape_small_and_cancelling_outputs(
+    seq_lens_dtype, score_factor, value_factor
+):
+    if arch_info.get_arch() != "gfx1250":
+        pytest.skip("gfx1250 direct-output experiment")
+    from ow_bench import attention_direct_output as bench
+    from ow_bench.attention_bench_utils import storage_record
+
+    call, lengths = bench.make_large_case(
+        168, 32768, e4m3_dtype, seq_lens_dtype=seq_lens_dtype
+    )
+    # The factory shares its scale tensor. Replace each scale separately.
+    call["q_descale"] = torch.tensor(
+        [score_factor / 16], dtype=torch.float32, device=call["q"].device
+    )
+    call["v_descale"] = torch.tensor(
+        [value_factor / 16], dtype=torch.float32, device=call["q"].device
+    )
+    storage = storage_record(call)
+    assert storage["bytes_per_kv_tensor"] > 2**31
+    assert storage["max_live_page_offset_bytes"] > 2**31
+    bench.sweep.validate_edge_pages(call, lengths)
+    graphs, outputs, observed = {}, {}, {}
+    buffers = []
+    for name, direct in (("stock", False), ("direct", True)):
+        outputs[name] = torch.empty_like(call["out"])
+        local_call = dict(call, out=outputs[name])
+        row = dict(name=name, producer="default", direct_output=direct)
+        observed[name] = {}
+        with bench.steer(ua, row, observed[name]):
+            graph, held = bench.capture(
+                lambda kwargs=local_call: ua.unified_attention(**kwargs), 3
+            )
+        graphs[name] = graph
+        buffers.append(held)
+        bench.assert_launch(2, row, observed[name])
+
+    for flip in (False, True):
+        if flip:
+            call["q"].copy_((-call["q"].float()).to(e4m3_dtype))
+        for name in ("stock", "direct"):
+            outputs[name].fill_(float("nan"))
+            graphs[name].replay()
+        torch.cuda.synchronize()
+        stats = bench.check(outputs["direct"], outputs["stock"], max_relative_rms=0.02)
+        assert stats["status"] == "pass", stats
+        assert torch.isfinite(outputs["direct"]).all(), stats

@@ -211,6 +211,8 @@ matches metadata slots, including graph padding. It is off by default.
 `AITER_UA_PRIMARY_DECODE_DIRECT=1` tests direct BF16 output for that primary
 row on gfx1250. It is off by default and read at import. One two-head
 producer writes the output without partial buffers or a merge launch.
+It keeps the stock split2 boundaries and merges the two FP32 partials in registers.
+The direct path requires split2 to be selected first.
 Metadata slots without Q/output rows exit before loads or stores. Calls
 that request partials or an output epilogue keep their split path.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that

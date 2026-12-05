@@ -1200,6 +1200,7 @@ def _unified_attention_decode_2h(
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
         OUTPUT_DIRECT=NUM_SEGMENTS == 1,
+        INTERNAL_SEGMENTS=2 if NUM_SEGMENTS == 1 else 1,
         NUM_OUTPUT_TOKENS=params.num_tokens if NUM_SEGMENTS == 1 else 0,
         output_stride_0=params.out.stride(0) if NUM_SEGMENTS == 1 else 0,
         output_stride_1=params.out.stride(1) if NUM_SEGMENTS == 1 else 0,
@@ -1225,12 +1226,17 @@ def _gfx1250_primary_decode_direct(
         and params.out.shape == params.q.shape
         and params.out.stride(-1) == 1
         and params.num_tokens <= params.num_seqs
+        and num_segments == 2
         and decode_2h_supported(params, tile_size, num_segments)
     ):
         return False
     config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
     row = config.get("PRIMARY_DECODE_SPLIT")
-    return row is not None and params.num_seqs == row["NUM_SEQS"]
+    return (
+        row is not None
+        and params.num_seqs == row["NUM_SEQS"]
+        and row["NUM_SEGMENTS"] == 2
+    )
 
 
 # Triton split-KV decode producers, most specialised first. Each one writes the same

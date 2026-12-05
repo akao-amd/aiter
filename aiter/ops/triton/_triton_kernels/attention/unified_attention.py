@@ -1308,6 +1308,7 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "IS_Q_FP8",
         "USE_SINKS",
         "OUTPUT_DIRECT",
+        "INTERNAL_SEGMENTS",
         "NUM_OUTPUT_TOKENS",
     ],
 )
@@ -1340,6 +1341,7 @@ def kernel_unified_attention_decode_2h(
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
     OUTPUT_DIRECT: tl.constexpr = False,
+    INTERNAL_SEGMENTS: tl.constexpr = 1,
     NUM_OUTPUT_TOKENS: tl.constexpr = 0,
     output_stride_0: tl.int64 = 0,
     output_stride_1: tl.int64 = 0,
@@ -1350,12 +1352,14 @@ def kernel_unified_attention_decode_2h(
     heads' K at once through a block-diagonal Q (zeros outside each row's own head half);
     PV accumulates [16, 128] and each row keeps its own head's half. Writes the same split
     partials as kernel_unified_attention with GRID_3D (split KV only), so the same reduce follows.
-    OUTPUT_DIRECT uses one segment and writes normalized BF16 without partial buffers.
+    OUTPUT_DIRECT keeps two stock segments and merges them before the BF16 store.
     """
     HD: tl.constexpr = 64
     TILE: tl.constexpr = 64
     tl.static_assert(
-        NUM_SEGMENTS_PER_SEQ == 1 if OUTPUT_DIRECT else NUM_SEGMENTS_PER_SEQ > 1
+        (NUM_SEGMENTS_PER_SEQ == 1 and INTERNAL_SEGMENTS == 2)
+        if OUTPUT_DIRECT
+        else (NUM_SEGMENTS_PER_SEQ > 1 and INTERNAL_SEGMENTS == 1)
     )
     pair_idx = tl.program_id(0)
     seq_idx = tl.program_id(1)
@@ -1368,7 +1372,9 @@ def kernel_unified_attention_decode_2h(
     qk_scale = scale * RCP_LN2
 
     seq_len = tl.load(seq_lens_ptr + seq_idx)
-    tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
+    tiles_per_segment = cdiv_fn(
+        seq_len, NUM_SEGMENTS_PER_SEQ * INTERNAL_SEGMENTS * TILE
+    )
     segm_tile_start = segm_idx * tiles_per_segment
     if segm_tile_start * TILE >= seq_len:
         if OUTPUT_DIRECT:
@@ -1433,32 +1439,48 @@ def kernel_unified_attention_decode_2h(
     )  # [64, 128]
     block_table_offset = seq_idx * block_table_stride
 
-    for j in range(segm_tile_start, tile_end):
-        page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
-        K = tl.load(
-            key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
-        ).to(Q.dtype)
-        V = tl.load(
-            value_cache_ptr + page * stride_v_cache_0 + v_off_page, cache_modifier=".cg"
-        ).to(Q.dtype)
-        S = qk_scale * tl.dot(Q, K)  # [16, 64]
-        if (j + 1) * TILE > seq_len:
-            S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-        P = tl.math.exp2(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.math.exp2(M - m_j)
-        acc = acc * alpha[:, None]
-        L = L * alpha + l_j
-        M = m_j
-        acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
+    for internal_segment in tl.static_range(0, INTERNAL_SEGMENTS):
+        if OUTPUT_DIRECT and internal_segment > 0:
+            segm_tile_start = internal_segment * tiles_per_segment
+            tile_end = tl.minimum(segm_tile_start + tiles_per_segment, num_tiles)
+            M = tl.full([16], float("-inf"), dtype=tl.float32)
+            L = tl.full([16], 1.0, dtype=tl.float32)
+            L = tl.where(segm_tile_start * TILE < seq_len, L, 0.0)
+            acc = tl.zeros([16, 2 * HD], dtype=tl.float32)
 
-    acc = acc * out_factor
-    # keep each row's own head half: [16, 2, 64] -> [16, 64]
-    acc3 = tl.reshape(acc, (16, 2, HD))
-    sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
-    out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
+        for j in range(segm_tile_start, tile_end):
+            page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
+            K = tl.load(
+                key_cache_ptr + page * stride_k_cache_0 + k_off_page,
+                cache_modifier=".cg",
+            ).to(Q.dtype)
+            V = tl.load(
+                value_cache_ptr + page * stride_v_cache_0 + v_off_page,
+                cache_modifier=".cg",
+            ).to(Q.dtype)
+            S = qk_scale * tl.dot(Q, K)  # [16, 64]
+            if (j + 1) * TILE > seq_len:
+                S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
+            m_j = tl.maximum(M, tl.max(S, axis=1))
+            m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+            P = tl.math.exp2(S - m_j[:, None])
+            l_j = tl.sum(P, axis=1)
+            alpha = tl.math.exp2(M - m_j)
+            acc = acc * alpha[:, None]
+            L = L * alpha + l_j
+            M = m_j
+            acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
+
+        acc = acc * out_factor
+        # keep each row's own head half: [16, 2, 64] -> [16, 64]
+        acc3 = tl.reshape(acc, (16, 2, HD))
+        sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
+        out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
+        if OUTPUT_DIRECT and internal_segment == 0:
+            first_out = out
+            first_M = M
+            first_L = L
+
     offs_d = tl.arange(0, HD)
     if OUTPUT_DIRECT:
         output_offset = (
@@ -1466,7 +1488,15 @@ def kernel_unified_attention_decode_2h(
             + q_head[:, None] * output_stride_1
             + offs_d[None, :]
         )
-        out = tl.where(L[:, None] == 0.0, 0.0, out / L[:, None])
+        # Use the same split2 max and FP32 reductions as the separate merge.
+        maxima = tl.join(first_M, M)
+        overall_max = tl.max(maxima, axis=1)
+        rescale = tl.math.exp2(maxima - overall_max[:, None])
+        overall_expsum = tl.sum(tl.join(first_L, L) * rescale, axis=1)
+        out = tl.sum(tl.join(first_out, out) * rescale[:, None, :], axis=2)
+        out = tl.where(
+            overall_expsum[:, None] == 0.0, 0.0, out / overall_expsum[:, None]
+        )
         tl.store(segm_output_ptr + output_offset, out)
     else:
         segm_output_offset = (
