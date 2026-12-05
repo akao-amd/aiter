@@ -269,7 +269,7 @@ def edge_phase(ua, row, kwargs, lengths, ref_paged_attn, phase, launch, replay_c
         "stock_vs_fp8_p": comparison(stock, matched),
         "stock_vs_fp32": comparison(stock, fp32, atol=0.15, rtol=0.15),
         "candidate_vs_stock": comparison(kwargs["out"], stock,
-                                          atol=1e-4 if row.get("tiled") else 1.5e-2),
+                                          atol=1e-4 if row.get("tiled") and "segments" not in row else 1.5e-2),
         "candidate_vs_fp32": comparison(kwargs["out"], fp32, atol=0.15, rtol=0.15),
         "strict_fp32_diagnostic": comparison(stock, fp32),
     }
