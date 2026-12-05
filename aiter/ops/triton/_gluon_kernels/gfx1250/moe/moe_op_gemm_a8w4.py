@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "SOURCE_FP8_GATHER",
     ],
 )
 
@@ -1039,16 +1040,24 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    SOURCE_FP8_GATHER: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if SOURCE_FP8_GATHER:
+        gl.static_assert(GatherIndx is not None and not is_x_microscaled)
+        gl.static_assert(SPARSE_ROW_WMMA and SPARSE_ROW_EPILOGUE and ZERO_PAD_N)
+        gl.static_assert(PRESHUFFLED and N_EXPTS_ACT == 4)
+        gl.static_assert(X.dtype.element_ty == gl.float8e4nv)
     if WEIGHT_K_LIMIT:
         gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)
     if SPARSE_ROW_WMMA:
         gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
         gl.static_assert(num_warps == 4 and APPLY_SWIGLU)
-        gl.static_assert(not is_x_microscaled and GatherIndx is None)
+        gl.static_assert(
+            not is_x_microscaled and (GatherIndx is None or SOURCE_FP8_GATHER)
+        )
     MX_PACK_DIVISOR: gl.constexpr = 32
 
     if is_x_microscaled and X_SCALE_TDM:
@@ -1131,7 +1140,17 @@ def _moe_gemm_a8w4_decode(
     if GatherIndx is None:
         X += start_m.to(index_type) * stride_x_m
     else:
-        if GatherIndx.dtype.element_ty == gl.uint16:
+        if SOURCE_FP8_GATHER:
+            # Keep narrow routing storage; use int32 coordinates for TDM.
+            gl.static_assert(
+                GatherIndx.dtype.element_ty == gl.uint16
+                or GatherIndx.dtype.element_ty == gl.int32
+            )
+            IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
+                0, gl.BlockedLayout([1, 8], [32, 1], [1, num_warps], [0, 1])
+            )
+            oob_idx = num_tokens
+        elif GatherIndx.dtype.element_ty == gl.uint16:
             IDX_LAYOUT: gl.constexpr = gl.SliceLayout(
                 0, gl.BlockedLayout([1, 16], [32, 1], [1, num_warps], [0, 1])
             )
@@ -1149,7 +1168,10 @@ def _moe_gemm_a8w4_decode(
         mask_idx = offs_x_m < M
         offs_x_m = offs_x_m % M
         GatherIndx += start_m
-        offs_x_m = gl.load(GatherIndx + offs_x_m) // N_EXPTS_ACT
+        if SOURCE_FP8_GATHER:
+            offs_x_m = gl.load(GatherIndx + offs_x_m).to(gl.int32) // N_EXPTS_ACT
+        else:
+            offs_x_m = gl.load(GatherIndx + offs_x_m) // N_EXPTS_ACT
         offs_x_m = gl.where(mask_idx, offs_x_m, oob_idx)
 
     W_K_DIVISOR: gl.constexpr = 2
@@ -1728,7 +1750,9 @@ def _moe_gemm_a8w4_decode(
     if SPARSE_ROW_EPILOGUE:
         gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
         gl.static_assert(num_warps == 4 and APPLY_SWIGLU)
-        gl.static_assert(not is_x_microscaled and GatherIndx is None)
+        gl.static_assert(
+            not is_x_microscaled and (GatherIndx is None or SOURCE_FP8_GATHER)
+        )
         gl.static_assert(X_static_scale is not None and Quant_static_scale is not None)
         gl.static_assert(Gammas is None and not HAS_MX_OUT)
         bias = None

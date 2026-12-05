@@ -433,6 +433,8 @@ def moe_gemm_a8w4(
     # Caller declaration: weights at K >= zero_padded_K are zero.
     # Retains matrix K and scale storage; inputs and scales must be finite.
     zero_padded_K: int | None = None,
+    # Primary GPT-OSS FC1: gather already-quantized source rows with TDM.
+    source_fp8_gather: bool = False,
 ):
     """
     Y[:, :] = 0.
@@ -445,6 +447,8 @@ def moe_gemm_a8w4(
     ``zero_padded_K`` declares zero trailing weight columns. The narrow
     gfx1250 FC2 shortcut retains matrix K and scale storage. Inputs and
     scales must be finite. Other shapes use the full weight descriptor.
+    ``source_fp8_gather`` accepts 168 source FP8 rows and 672 routing indices
+    for the paired, sparse gfx1250 FC1 with declared zero trailing N rows.
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
@@ -530,6 +534,51 @@ def moe_gemm_a8w4(
         and 0 < M <= _MOE_GENERAL_MAX_M
         and (N, K) in _MOE_GENERAL_FC1_SHAPES
     )
+    if source_fp8_gather:
+        if not (
+            use_gluon
+            and get_arch() == "gfx1250"
+            and block_m == 16
+            and num_tokens == 168
+            and M == 672
+            and N == 3072
+            and K == 2944
+            and x.ndim == 2
+            and x.dtype == torch.float8_e4m3fn
+            and x.is_contiguous()
+            and gather_indx is not None
+            and gather_indx.dtype in (torch.uint16, torch.int32)
+            and gather_indx.ndim == 1
+            and gather_indx.is_contiguous()
+            and gather_indx.device == x.device
+            and routing_data.n_expts_tot == 128
+            and routing_data.n_expts_act == 4
+            and w.shape[0] == 128
+            and preshuffled
+            and swizzle_mx_scale == "GFX1250_SCALE"
+            and apply_swiglu_matmul
+            and not out_mx_quant
+            and not x_has_mx
+            and out_dtype == torch.float8_e4m3fn
+            and scatter_indx is None
+            and gammas is None
+            and ep_scatter is None
+            and gate_valid is None
+            and residual is None
+            and unpadded_N is None
+            and unpadded_K is None
+            and zero_padded_N == 2880
+            and zero_padded_K is None
+            and x_static_scale is not None
+            and x_static_scale.numel() == 1
+            and quant_static_scale is not None
+            and quant_static_scale.numel() == 1
+            and _GPT_OSS_SPARSE_FC1_WMMA
+            and _GPT_OSS_SPARSE_FC1_EPILOGUE
+        ):
+            raise ValueError(
+                "source_fp8_gather requires the primary sparse FP8 FC1 contract"
+            )
     if (
         _32K_MOE_UP_ROW_TILES
         and use_gluon
@@ -547,7 +596,7 @@ def moe_gemm_a8w4(
         and ep_scatter is None
         and gate_valid is None
         and not x_has_mx
-        and gather_indx is None
+        and (gather_indx is None or source_fp8_gather)
         and x_static_scale is not None
         and quant_static_scale is not None
         and "up_row_tiles" in config
@@ -561,6 +610,16 @@ def moe_gemm_a8w4(
             num_buffers=min(
                 up_tiles["num_buffers"], triton.cdiv(K, up_tiles["block_k"])
             ),
+        )
+    if source_fp8_gather and not (
+        row_tile_factor == 2
+        and config["block_n"] == 128
+        and config["block_k"] == 128
+        and config["num_buffers"] == 3
+        and config["num_warps"] == 4
+    ):
+        raise ValueError(
+            "source_fp8_gather requires the configured paired sparse FC1 tiles"
         )
     # allocate output memory. With out_mx_quant=True, the kernel writes fp8 e4m3
     # into y; otherwise the requested out_dtype (bf16).
@@ -887,6 +946,7 @@ def moe_gemm_a8w4(
             ),
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
+            **({"SOURCE_FP8_GATHER": True} if source_fp8_gather else {}),
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
