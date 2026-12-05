@@ -38,9 +38,14 @@ class LaunchAudit:
                 if actual not in self.observed:
                     self.observed.append(actual)
                 assert bound["N"] == 3072 and bound["K"] == 2944
+                expected_n = 23 if actual["zero_pad_n"] else 24
+                assert bound["grid_n"] == expected_n, "Wrong FC1 N grid"
+                assert grid == (bound["grid_m"] * expected_n,), "Wrong FC1 launch grid"
                 assert (
                     actual == self.expected
                 ), f"FC1 launch mismatch: expected {self.expected}, got {actual}"
+            else:
+                assert not bound["ZERO_PAD_N"], "FC2 must retain its complete grid"
             return launch(*args, **kwargs)
 
         return checked
