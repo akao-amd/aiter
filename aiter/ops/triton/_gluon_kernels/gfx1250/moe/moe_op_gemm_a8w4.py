@@ -1105,19 +1105,18 @@ def _moe_gemm_a8w4_decode(
         gl.static_assert(Gammas is None and Quant_static_scale is not None)
         gl.static_assert(Y.dtype.element_ty == gl.float8e4nv)
         if pid_n == grid_n - 1:
-            # The caller explicitly declares this whole final tile zero-padded.
+            # The last compute tile owns the omitted zero-padding tile.
             ZERO_LAYOUT: gl.constexpr = gl.BlockedLayout([1, 4], [8, 4], [4, 1], [1, 0])
             rm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, ZERO_LAYOUT))
             rn = gl.arange(0, OUT_BLOCK_N // 4, layout=gl.SliceLayout(0, ZERO_LAYOUT))
             zeros = gl.full((BLOCK_M, OUT_BLOCK_N // 4), 0, gl.uint32, ZERO_LAYOUT)
             row = start_m.to(index_type) + block_id.to(index_type) * BLOCK_M
-            col = pid_n.to(index_type) * OUT_BLOCK_N
+            col = (pid_n.to(index_type) + 1) * OUT_BLOCK_N
             base = Y + row * stride_y_m + col * stride_y_n
             base = base.to(gl.pointer_type(gl.uint32))
             offsets = rm[:, None] * (stride_y_m // 4) + rn[None, :]
             mask = (block_id * BLOCK_M + rm < M)[:, None]
             gl.amd.gfx1250.buffer_store(zeros, base, offsets, mask=mask)
-            return
     # expt_id, block_id = expt_id.to(index_type), block_id.to(index_type)
     # start_m = start_m.to(index_type)
     # pid_n = pid_n.to(index_type)

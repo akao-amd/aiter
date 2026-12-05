@@ -616,9 +616,27 @@ def moe_gemm_a8w4(
     expt_hist_sum = None if expt_data is None else expt_data.token_offs_pad[-1]
     expt_token_offs_raw = None if expt_data is None else expt_data.token_offs_raw
     expt_block_pid_map = None if expt_data is None else expt_data.block_pid_map
+    zero_pad_n = (
+        use_gluon
+        and block_m == 16
+        and config["persistent_iters"] <= 1
+        and zero_padded_N == 2880
+        and N == 3072
+        and K == 2944
+        and row_tile_factor == 2
+        and config["block_n"] == 128
+        and config["num_warps"] == 4
+        and gammas is None
+        and scatter_indx is None
+        and y_ptr.dtype == torch.float8_e4m3fn
+        and stride_y_n == 1
+        and stride_y_m == 1536
+    )
+    # The last compute CTA fills the omitted tile's zero FP8 output.
+    # Keep N and the output allocation at their physical padded widths.
     # pid grid
     grid_m = routing_data.n_blocks(M, config["block_m"])
-    grid_n = triton.cdiv(N, config["block_n"])
+    grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:
         num_blocks_n = grid_n
         grid_n = triton.cdiv(num_blocks_n, config["persistent_iters"])
@@ -763,19 +781,7 @@ def moe_gemm_a8w4(
                 and stride_y_m % 4 == 0
                 and N % 8 == 0
             ),
-            ZERO_PAD_N=(
-                zero_padded_N == 2880
-                and N == 3072
-                and K == 2944
-                and row_tile_factor == 2
-                and config["block_n"] == 128
-                and config["num_warps"] == 4
-                and gammas is None
-                and scatter_indx is None
-                and y_ptr.dtype == torch.float8_e4m3fn
-                and stride_y_n == 1
-                and stride_y_m == 1536
-            ),
+            ZERO_PAD_N=zero_pad_n,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
