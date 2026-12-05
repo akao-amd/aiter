@@ -7,6 +7,23 @@ import torch
 from aiter import logger
 
 
+# opt_weekend BRIEF.md v1 + Amendment1
+def make_expert_boundary_inputs(count):
+    """Make consistent gathered activations and routing at an exact expert row count."""
+    from aiter.ops.triton.moe.moe_routing.routing import routing
+    from op_tests.triton_tests.moe.test_moe_a8w4_up_row_tiles import make_inputs
+
+    xq, scale, _, old_scatter = make_inputs(168, "random")
+    unsorted = xq[old_scatter.long().view(168, 4)[:, 0]]
+    gen = torch.Generator(device="cuda").manual_seed(9000 + count)
+    logits = torch.randn((168, 128), dtype=torch.float32, device="cuda", generator=gen)
+    logits[:, 0] = -100
+    logits[:count, 0] = 100
+    rd, gather, scatter = routing(logits, 4, sm_first=False)
+    assert int(rd.expt_hist[0]) == count
+    return unsorted[gather.long() // 4], scale, rd, scatter
+
+
 def assert_close(ref, tri, maxtol=None, rmstol=None, description="--", verbose=True):
     if tri.dtype.itemsize == 1:
         ref_as_type = ref.to(tri.dtype)
