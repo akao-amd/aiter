@@ -1307,6 +1307,8 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "num_stages",
         "IS_Q_FP8",
         "USE_SINKS",
+        "K_CACHE_MODIFIER",
+        "V_CACHE_MODIFIER",
     ],
 )
 
@@ -1337,6 +1339,8 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    K_CACHE_MODIFIER: tl.constexpr,
+    V_CACHE_MODIFIER: tl.constexpr,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1349,6 +1353,8 @@ def kernel_unified_attention_decode_2h(
     TILE: tl.constexpr = 64
     # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)
     tl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
+    tl.static_assert(K_CACHE_MODIFIER == ".cg" or K_CACHE_MODIFIER == ".ca")
+    tl.static_assert(V_CACHE_MODIFIER == ".cg" or V_CACHE_MODIFIER == ".ca")
     pair_idx = tl.program_id(0)
     seq_idx = tl.program_id(1)
     segm_idx = tl.program_id(2)
@@ -1412,10 +1418,12 @@ def kernel_unified_attention_decode_2h(
     for j in range(segm_tile_start, tile_end):
         page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
         K = tl.load(
-            key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
+            key_cache_ptr + page * stride_k_cache_0 + k_off_page,
+            cache_modifier=K_CACHE_MODIFIER,
         ).to(Q.dtype)
         V = tl.load(
-            value_cache_ptr + page * stride_v_cache_0 + v_off_page, cache_modifier=".cg"
+            value_cache_ptr + page * stride_v_cache_0 + v_off_page,
+            cache_modifier=V_CACHE_MODIFIER,
         ).to(Q.dtype)
         S = qk_scale * tl.dot(Q, K)  # [16, 64]
         if (j + 1) * TILE > seq_len:

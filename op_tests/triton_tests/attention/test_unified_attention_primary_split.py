@@ -122,7 +122,6 @@ def test_default_off_and_primary_shape(monkeypatch):
         ("softcap", 1.0),
         ("use_alibi_slopes", True),
         ("use_qq_bias", True),
-        ("output_scale", object()),
         ("q_dtype", torch.bfloat16),
         ("kv_cache_dtype", torch.bfloat16),
         ("v_cache_dtype", torch.bfloat16),
@@ -135,6 +134,15 @@ def test_other_calls_keep_stock_split(monkeypatch, field, value):
     p = params()
     setattr(p, field, value)
     assert choose(p) == 4
+
+
+def test_fp8_output_scale_keeps_primary_split(monkeypatch):
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
+    monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
+    monkeypatch.setattr(ua, "_UA_PRIMARY_DECODE_SPLIT", True)
+    p = params()
+    p.output_scale = object()
+    assert choose(p) == 2
 
 
 def test_other_arch_backend_producer_and_tile_keep_stock(monkeypatch):

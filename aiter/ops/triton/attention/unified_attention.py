@@ -66,6 +66,7 @@ except:  # noqa: E722
 _GLUON_REDUCE_MAX_SEGMENTS = 8
 # BRIEF.md v1 + Amendment1: test lower split setup/merge work at the serving cap.
 _UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
+_UA_DECODE_CACHE_POLICY = os.environ.get("AITER_UA_DECODE_CACHE_POLICY", "stock")
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -1162,12 +1163,32 @@ def _gfx1250_primary_decode_split(
     return num_segments
 
 
+def decode_2h_cache_policy_supported(
+    params: _UAParams, tile_size: int, num_segments: int
+) -> bool:
+    """Limit the experimental cache policy to the TP2 FP8 decode test shapes."""
+    return (
+        DEVICE_ARCH == "gfx1250"
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.num_seqs in (48, 168)
+        and 0 < params.num_tokens <= params.num_seqs
+        and 0 < params.max_seqlen_k <= 131072
+        and params.q_dtype == e4m3_dtype
+        and decode_2h_supported(params, tile_size, num_segments)
+    )
+
+
 def _unified_attention_decode_2h(
     params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
 ):
     # TILE_SIZE is 64 here (decode_2h_supported); the producers share one signature.
     # Its own table: the attn_3d one-head entry's num_stages does not fit this producer.
     config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    if _UA_DECODE_CACHE_POLICY != "stock" and decode_2h_cache_policy_supported(
+        params, TILE_SIZE, NUM_SEGMENTS
+    ):
+        config.update(config["CACHE_VARIANTS"][_UA_DECODE_CACHE_POLICY])
     kernel_unified_attention_decode_2h[
         (params.num_kv_heads // 2, params.num_seqs, NUM_SEGMENTS)
     ](
@@ -1195,6 +1216,8 @@ def _unified_attention_decode_2h(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
+        K_CACHE_MODIFIER=config["K_CACHE_MODIFIER"],
+        V_CACHE_MODIFIER=config["V_CACHE_MODIFIER"],
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],

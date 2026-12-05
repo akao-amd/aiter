@@ -208,6 +208,16 @@ runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
 row to gfx1250 Gluon FP8 queries with 32 query heads and 4 KV heads. The row
 matches metadata slots, including graph padding. It is off by default.
+BRIEF.md v1 + Amendment1: `AITER_UA_DECODE_CACHE_POLICY` selects an
+experimental K/V load policy from the `attn_decode_2h` row's `CACHE_VARIANTS`.
+The default `stock` keeps both `.cg`; `k-cache`, `v-cache` and `kv-cache`
+select `.ca` for K, V or both. The flag is read at import. It applies only
+to gfx1250 FP8 queries with 32 query heads, 4 KV heads, plain NHD page64,
+48 or 168 metadata slots, and declared context at most 131072. Other
+calls keep the stock policy. FP32 split partials and the segment reduce,
+including calibrated FP8 output scaling, use the existing path. Run
+`ow_bench.attention_stock_cache_policy` to check content mutations, replay,
+served outputs and gross energy before considering a policy for serving.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 

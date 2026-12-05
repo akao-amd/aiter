@@ -305,6 +305,26 @@
       "num_warps": 1,
       "num_stages": 3,
       "waves_per_eu": 2,
+      "K_CACHE_MODIFIER": ".cg",
+      "V_CACHE_MODIFIER": ".cg",
+      "CACHE_VARIANTS": {
+        "stock": {
+          "K_CACHE_MODIFIER": ".cg",
+          "V_CACHE_MODIFIER": ".cg"
+        },
+        "k-cache": {
+          "K_CACHE_MODIFIER": ".ca",
+          "V_CACHE_MODIFIER": ".cg"
+        },
+        "v-cache": {
+          "K_CACHE_MODIFIER": ".cg",
+          "V_CACHE_MODIFIER": ".ca"
+        },
+        "kv-cache": {
+          "K_CACHE_MODIFIER": ".ca",
+          "V_CACHE_MODIFIER": ".ca"
+        }
+      },
       "PRIMARY_DECODE_SPLIT": {
         "NUM_SEQS": 168,
         "NUM_SEGMENTS": 2
