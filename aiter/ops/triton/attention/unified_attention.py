@@ -1108,8 +1108,10 @@ def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) ->
 
     Only what the kernel computes is checked here: all-decode split KV, GQA 8, head
     size 64, page = tile = 64, an even KV-head count, plain contiguous NHD fp8 K/V,
-    bf16 or fp8 Q, sinks optional, and nothing else (no window, softcap, alibi,
-    qq_bias or output scale). Whether an arch takes this producer is its tuned table's
+    bf16 or fp8 Q, sinks optional, and nothing else (no window, softcap, alibi or
+    qq_bias). An output scale / FP8 output is fine: the producer only writes FP32
+    split partials (num_segments > 1 here), and the segment reduce applies
+    output_scale and the FP8 clamp. Whether an arch takes this producer is its tuned table's
     decision: an `attn_decode_2h` section in the arch's triton DEFAULT.json (see
     _select_triton_split_decode).
     """
@@ -1128,7 +1130,6 @@ def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) ->
         and not params.softcap
         and not params.use_alibi_slopes
         and not params.use_qq_bias
-        and params.output_scale is None
         and params.kv_cache_dtype == params.v_cache_dtype == e4m3_dtype
         and params.q.stride(-1) == 1
         and k.shape == v.shape
