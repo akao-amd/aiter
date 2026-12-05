@@ -2486,7 +2486,6 @@ def attention_loop_tensor_subtile_split(
     return M, L, acc
 
 
-
 # LOOP_VARIANT 3 (attention_loop_fp8_folded)
 _P_FP8_SCALE = gl.constexpr(256.0)  # fp8 P is fed to the PV WMMA as P * 256
 _P_FP8_LOG2 = gl.constexpr(8.0)  # log2(_P_FP8_SCALE)
@@ -2539,7 +2538,9 @@ def attention_loop_fp8_folded(
     MERGE_EPI_TDM_WAITS: gl.constexpr = cfg.NUM_BUFFERS == 3
 
     QK_scale = pgm.QK_scale
-    FOLD: gl.constexpr = q.dtype.is_fp8()  # an NVFP4 K never gets here (static_assert: variants 0-2)
+    FOLD: gl.constexpr = (
+        q.dtype.is_fp8()
+    )  # an NVFP4 K never gets here (static_assert: variants 0-2)
     if FOLD:
         P_SHIFT: gl.constexpr = _P_FP8_LOG2
         L = L * _P_FP8_SCALE  # the sink term, in the units of the scaled P
@@ -2942,6 +2943,7 @@ unified_attention_gluon_kernel_2d_repr = make_kernel_repr(
         "KV_NVFP4",
         "V_NVFP4",
         "GATE",
+        "NARROW_SEQ_LEN",
         "num_warps",
         "waves_per_eu",
     ],
@@ -3024,6 +3026,7 @@ def _unified_attention_gluon_kernel_2d(
     gate_ptr=None,
     gate_stride_0=None,
     GATE: gl.constexpr = False,
+    NARROW_SEQ_LEN: gl.constexpr = False,
 ):
     NUM_WARPS: gl.constexpr = gl.num_warps()
     kv_head_idx = gl.program_id(0)
@@ -3193,6 +3196,11 @@ def _unified_attention_gluon_kernel_2d(
         q_scales = None
 
     seq_len = gl.load(seq_lens_ptr + seq_idx)
+    if NARROW_SEQ_LEN:
+        gl.static_assert(ALL_DECODE and not SPEC_DECODE and NUM_SPLITS == 1)
+        gl.static_assert(SLIDING_WINDOW == 127 and BLOCK_SIZE == 64 and TILE_SIZE == 64)
+        # The public wrapper admits lengths bounded by the caller's <=1M maximum.
+        seq_len = seq_len.to(gl.int32)
     context_len = seq_len - cur_batch_query_len
     block_tables_ptr_shifted = block_tables_ptr + seq_idx * block_table_stride
     if CAUSAL:

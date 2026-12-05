@@ -208,6 +208,11 @@ runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
 row to gfx1250 Gluon FP8 queries with 32 query heads and 4 KV heads. The row
 matches metadata slots, including graph padding. It is off by default.
+`AITER_UA_SWA_LENGTH_NARROW=1` casts loaded int64 lengths to int32 in the
+gfx1250 page-64, window-127 SWA decode path. It requires FP8 Q/K/V, 32 query
+heads, 4 KV heads, head size 64, and 48 or 168 metadata slots. The caller must
+bound lengths by its declared maximum of at most 1M and back every query,
+output and prefetch page. The flag is off by default and read at import.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 

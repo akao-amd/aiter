@@ -66,6 +66,8 @@ except:  # noqa: E722
 _GLUON_REDUCE_MAX_SEGMENTS = 8
 # BRIEF.md v1 + Amendment1: test lower split setup/merge work at the serving cap.
 _UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
+# BRIEF.md v1 + Amendment1: keep bounded SWA position arithmetic in int32.
+_UA_SWA_LENGTH_NARROW = os.environ.get("AITER_UA_SWA_LENGTH_NARROW", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -1428,6 +1430,57 @@ _reduce_segments_{arch}(
 """
 
 
+def _gfx1250_swa_length_narrow(
+    params: _UAParams, tile, block_m, loop_variant, num_buffers, output_gate=None
+):
+    """Select bounded int64-to-int32 lengths for the page-64 TP2 SWA decode.
+
+    The caller must keep device lengths in [0, max_seqlen_k]. Every decode
+    metadata slot must have a query row, output row and valid prefetch pages.
+    """
+    return bool(
+        _UA_SWA_LENGTH_NARROW
+        and DEVICE_ARCH == "gfx1250"
+        and params.all_decode
+        and not params.spec_decode
+        and params.max_seqlen_q == 1
+        and params.num_seqs in (48, 168)
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.num_queries_per_kv == 8
+        and params.head_size == params.head_size_v == 64
+        and params.block_size == tile == 64
+        and block_m == 16
+        and loop_variant == 0
+        and num_buffers == 2
+        and params.sliding_window == 127
+        and params.causal
+        and not params.shuffled_kv_cache
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and params.softcap == 0
+        and output_gate is None
+        and params.q_dtype
+        == params.kv_cache_dtype
+        == params.v_cache_dtype
+        == e4m3_dtype
+        and params.out.dtype in (torch.bfloat16, e4m3_dtype)
+        and params.seqused_k.dtype == torch.int64
+        and params.seqused_k.stride(0) == 1
+        and 0 < params.max_seqlen_k <= 1048576
+        and params.block_table.shape[0] == params.num_seqs
+        and params.block_table.shape[1] * 64 >= params.max_seqlen_k
+        and params.block_table.dtype == torch.int32
+        and params.block_table.stride(1) == 1
+        and params.q.shape == params.out.shape == (params.num_seqs, 32, 64)
+        and params.q.stride(1) == params.out.stride(1) == 64
+        and params.q.stride(2) == params.out.stride(2) == 1
+        and params.q.stride(0) >= 2048
+        and params.out.stride(0) >= 2048
+        and params.num_blocks * 64 < 2**31
+    )
+
+
 def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
     """
     Internal wrapper for the gfx1250 gluon kernel.
@@ -1509,9 +1562,9 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
     assert BLOCK_Q >= 1
     # Each warp owns 16-row WMMA tiles of the BLOCK_M rows (warp_bases split the rows), so a
     # BLOCK_M below 16 * num_warps would leave a warp without rows.
-    assert BLOCK_M >= 16 * num_warps, (
-        f"BLOCK_M={BLOCK_M} needs at least 16 rows per warp (num_warps={num_warps})"
-    )
+    assert (
+        BLOCK_M >= 16 * num_warps
+    ), f"BLOCK_M={BLOCK_M} needs at least 16 rows per warp (num_warps={num_warps})"
     # Loop variant 0 is double-buffered only (static_assert in the kernel); a config that asks
     # for 3 buffers and is demoted to variant 0 above falls back to 2.
     if loop_variant == 0:
@@ -1600,6 +1653,9 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
         gate_ptr=output_gate,
         gate_stride_0=output_gate.stride(0) if output_gate is not None else None,
         GATE=output_gate is not None,
+        NARROW_SEQ_LEN=_gfx1250_swa_length_narrow(
+            params, TILE_SIZE, BLOCK_M, loop_variant, num_buffers, output_gate
+        ),
         enable_fp_fusion=True,
     )
 
