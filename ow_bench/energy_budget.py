@@ -184,7 +184,8 @@ def build_routing():
         for rd, gather, scatter in outs:
             ok &= finite(rd.gate_scal)
             for t in (gather, scatter):
-                ok &= bool(((t >= -1) & (t < M * 4)).all())  # -1 = padding
+                tl = t.long()  # uint16 indices: widen before the signed range check
+                ok &= bool(((tl >= -1) & (tl < M * 4)).all())  # -1 = padding
         return ok
     return fn, 36, check, {"fused_routing_env": os.environ.get("AITER_GPT_OSS_FUSED_ROUTING")}, None, None
 
