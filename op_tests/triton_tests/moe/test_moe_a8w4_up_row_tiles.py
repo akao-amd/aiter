@@ -24,7 +24,7 @@ def disable_tdm_gather(monkeypatch):
     monkeypatch.setattr(module, "is_tdm_avail", lambda: False)
 
 
-def make_weights(seed, device="cuda"):
+def make_weights(seed, device="cuda", full_fc2_k=False):
     gen = torch.Generator(device=device).manual_seed(seed)
     weights = []
     # Keep the serving storage padding: H2880 ->3072, I1440 ->1536.
@@ -32,6 +32,8 @@ def make_weights(seed, device="cuda"):
         raw = torch.randint(
             0, 256, (128, n, k // 2), dtype=torch.uint8, device=device, generator=gen
         )
+        if full_fc2_k and k == 1536:
+            live_k = k
         raw[:, live_n:, :] = 0
         raw[:, :, live_k // 2 :] = 0
         # Vary expert/N/K scales to expose descriptor indexing errors when BK

@@ -40,6 +40,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "SPARSE_ROW_WMMA",
         "SPARSE_ROW_EPILOGUE",
         "PACKED_EPILOGUE_STORE",
+        "STATIC_N",
     ],
 )
 
@@ -1035,9 +1036,15 @@ def _moe_gemm_a8w4_decode(
     SPARSE_ROW_WMMA: gl.constexpr = False,
     SPARSE_ROW_EPILOGUE: gl.constexpr = False,
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
+    STATIC_N: gl.constexpr = 0,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if STATIC_N:
+        gl.static_assert(STATIC_N == 2880 and BLOCK_M == 16 and BLOCK_N == 256)
+        gl.static_assert(BLOCK_K == 256 and NUM_BUFFERS == 2 and num_warps == 4)
+        gl.static_assert(not APPLY_SWIGLU and not is_x_microscaled)
+        N = STATIC_N
     if SPARSE_ROW_WMMA:
         gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
         gl.static_assert(num_warps == 4 and APPLY_SWIGLU)

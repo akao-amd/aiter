@@ -39,6 +39,7 @@ _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") 
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
+_GPT_OSS_FC2_STATIC_N = os.environ.get("AITER_GPT_OSS_FC2_STATIC_N", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -615,6 +616,33 @@ def moe_gemm_a8w4(
         num_blocks_n = grid_n
         grid_n = triton.cdiv(num_blocks_n, config["persistent_iters"])
     grid = grid_m * grid_n * config["split_k"]
+    fc2_static_n = (
+        _GPT_OSS_FC2_STATIC_N
+        and use_gluon
+        and block_m == 16
+        and config["persistent_iters"] <= 1
+        and M == 672
+        and N == 2880
+        and K == 1536
+        and not apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["block_n"] == 256
+        and config["block_k"] == 256
+        and config["num_buffers"] == 2
+        and config["num_warps"] == 4
+        and config["num_ctas"] == 1
+        and config["split_k"] == 1
+        and row_tile_factor == 1
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and x.dtype == torch.float8_e4m3fn
+        and y_ptr.dtype == torch.bfloat16
+        and not x_has_mx
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+    )
     # launch kernel
     if use_gluon and config["persistent_iters"] > 1:
         _moe_gemm_a8w4_decode_persistent_gluon[(grid,)](
@@ -734,6 +762,7 @@ def moe_gemm_a8w4(
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
             ROW_TILE_FACTOR=row_tile_factor,
+            STATIC_N=2880 if fc2_static_n else 0,
             SPARSE_ROW_WMMA=(
                 _GPT_OSS_SPARSE_FC1_WMMA
                 and row_tile_factor == 2
