@@ -11,6 +11,7 @@ import argparse
 import ast
 from copy import deepcopy
 import json
+import hashlib
 import importlib.util
 from pathlib import Path
 from types import ModuleType, SimpleNamespace as NS
@@ -27,6 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sglang-root", type=Path)
+    parser.add_argument("--expected-frontend-sha256")
     args = parser.parse_args()
     root = (
         args.sglang_root
@@ -34,12 +36,16 @@ def main():
     )
     torch.set_num_threads(1)
     source = (root / FRONTEND).read_text()
+    source_hash = hashlib.sha256(source.encode()).hexdigest()
+    if args.expected_frontend_sha256:
+        assert source_hash == args.expected_frontend_sha256, (root, source_hash)
     function = next(
         node
         for node in ast.parse(source).body
         if isinstance(node, ast.FunctionDef)
         and node.name == "aiter_w4a8_gfx1250_forward"
     )
+    assert "intermediate_size" in {arg.arg for arg in function.args.args}, root
     front = ModuleType("cpu_frontend")
     front.__dict__.update(
         torch=torch,
@@ -238,6 +244,8 @@ def main():
         brief="v1 + Amendment1",
         status="pass",
         cases=len(records),
+        frontend_source_sha256=source_hash,
+        frontend_root=str(root),
         normal_and_exception_outer_context_restoration=True,
         retained_B12_zero_padding_and_combine_flags_checked=True,
         caveat="Actual B12 frontend and collect/forward closures; CPU routing/quantization/GEMM substitutes, no numerical or GPU result.",

@@ -78,6 +78,9 @@ def work_proxy(hist, candidate):
             0 if candidate.get("combine_direct_input") else 168 * 4 * 4096 * 2
         ),
         combine_logical_IO_bytes=168 * 5 * 2880 * 2,
+        combine_padded_arithmetic_columns=(
+            3072 if candidate.get("combine_direct_input") else 4096
+        ),
     )
 
 
@@ -93,7 +96,7 @@ def main():
                     brief="v1 + Amendment 1",
                     batch=168,
                     candidates=configs,
-                    candidate_set="combine_direct_input_B12",
+                    candidate_set="combine_direct_chunks_B12",
                     operation=args.operation,
                     phase_seconds=args.seconds,
                     exclusive="gpus: 1x",
@@ -320,7 +323,7 @@ def main():
                         round=round_id,
                         pattern=pattern,
                         candidate=candidate,
-                        candidate_set="combine_direct_input_B12",
+                        candidate_set="combine_direct_chunks_B12",
                         work_proxy=work_proxy(histograms[pattern], candidate),
                         baseline_work_proxy=work_proxy(
                             histograms[pattern], baseline_effective

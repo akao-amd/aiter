@@ -289,6 +289,7 @@ def main():
         cases=records,
         launch_audit=state,
         combine_direct_input=True,
+        combine_direct_chunks=True,
         source="actual SGLang loader + Quark metadata + full frontend; both gather paths; unchanged and changed poisoned graphs",
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
