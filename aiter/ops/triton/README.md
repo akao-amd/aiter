@@ -208,6 +208,12 @@ runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
 row to gfx1250 Gluon FP8 queries with 32 query heads and 4 KV heads. The row
 matches metadata slots, including graph padding. It is off by default.
+`AITER_UA_NARROW_DECODE_LENGTHS=1` uses int32 loop indices after loading
+int64 lengths in the gfx1250 TP2 two-head decode shapes. It is off by
+default. Calls with a declared maximum KV length above 1M keep int64
+indices. Live lengths must fit the declared maximum, as on the stock path.
+Physical KV page IDs and their byte offsets stay int64. The split grid,
+FP32 partials, reduce, output scale and FP8 clamp stay the same.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 
