@@ -41,6 +41,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "SPARSE_ROW_EPILOGUE",
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
+        "WEIGHT_K_LIMIT",
     ],
 )
 
@@ -1037,9 +1038,16 @@ def _moe_gemm_a8w4_decode(
     SPARSE_ROW_EPILOGUE: gl.constexpr = False,
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
+    WEIGHT_K_LIMIT: gl.constexpr = 0,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if WEIGHT_K_LIMIT:
+        gl.static_assert(PRESHUFFLED and not CLAMP_BOUNDS)
+        gl.static_assert(APPLY_SWIGLU and ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
+        gl.static_assert(BLOCK_N == 128 and BLOCK_K == 128 and NUM_BUFFERS == 3)
+        gl.static_assert(WEIGHT_K_LIMIT == 2880 and num_warps == 4)
+        gl.static_assert(not is_x_microscaled and GatherIndx is None)
     if SPARSE_ROW_WMMA:
         gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
         gl.static_assert(num_warps == 4 and APPLY_SWIGLU)
@@ -1229,7 +1237,9 @@ def _moe_gemm_a8w4_decode(
             base=W,
             shape=(
                 N // W_PRESHUFFLE_FACTOR,
-                (K // W_K_DIVISOR) * W_PRESHUFFLE_FACTOR,
+                (WEIGHT_K_LIMIT if WEIGHT_K_LIMIT else K)
+                // W_K_DIVISOR
+                * W_PRESHUFFLE_FACTOR,
             ),
             strides=(stride_w_n, stride_w_k),
             block_shape=(PACKED_BLOCK_N_W, PACKED_BLOCK_K_W),
@@ -1238,7 +1248,7 @@ def _moe_gemm_a8w4_decode(
     else:
         w_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             base=W,
-            shape=(N, K // W_K_DIVISOR),
+            shape=(N, (WEIGHT_K_LIMIT if WEIGHT_K_LIMIT else K) // W_K_DIVISOR),
             strides=(stride_w_n, stride_w_k),
             block_shape=(PACKED_BLOCK_N_W, PACKED_BLOCK_K_W),
             layout=SHARED_LAYOUT_W,
@@ -1406,9 +1416,22 @@ def _moe_gemm_a8w4_decode(
                 async_copy.commit_group()
                 xs_ptrs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
-        )
+        if WEIGHT_K_LIMIT:
+            # The final declared half tile is the only partial weight load.
+            next_width = gl.where(
+                write_idx + 1 == WEIGHT_K_LIMIT // BLOCK_K,
+                (WEIGHT_K_LIMIT % BLOCK_K) // W_K_DIVISOR * W_PRESHUFFLE_FACTOR,
+                PACKED_BLOCK_K_W,
+            )
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                set_bounds=[w_desc.shape[0], next_width],
+            )
+        else:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1478,9 +1501,22 @@ def _moe_gemm_a8w4_decode(
                     cur_x_scales = gl.amd.gfx1250.buffer_load(XMxScale, xs_offs)
                     xs_offs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
-        )
+        if WEIGHT_K_LIMIT:
+            # The final declared half tile is the only partial weight load.
+            next_width = gl.where(
+                write_idx + 1 == WEIGHT_K_LIMIT // BLOCK_K,
+                (WEIGHT_K_LIMIT % BLOCK_K) // W_K_DIVISOR * W_PRESHUFFLE_FACTOR,
+                PACKED_BLOCK_K_W,
+            )
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                set_bounds=[w_desc.shape[0], next_width],
+            )
+        else:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1581,9 +1617,22 @@ def _moe_gemm_a8w4_decode(
                     cur_x_scales = gl.amd.gfx1250.buffer_load(XMxScale, xs_offs)
                     xs_offs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
-        )
+        if WEIGHT_K_LIMIT:
+            # The final declared half tile is the only partial weight load.
+            next_width = gl.where(
+                write_idx + 1 == WEIGHT_K_LIMIT // BLOCK_K,
+                (WEIGHT_K_LIMIT % BLOCK_K) // W_K_DIVISOR * W_PRESHUFFLE_FACTOR,
+                PACKED_BLOCK_K_W,
+            )
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                set_bounds=[w_desc.shape[0], next_width],
+            )
+        else:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )

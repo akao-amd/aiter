@@ -401,6 +401,8 @@ def moe_gemm_a8w4(
     # Requires finite activations/scales and positive static quant scales.
     # This keeps the physical output width; it does not act as unpadded_N.
     zero_padded_N: int | None = None,
+    # Caller declaration: trailing weight columns are zero; finite inputs/scales.
+    zero_padded_K: int | None = None,
 ):
     """
     Y[:, :] = 0.
@@ -410,6 +412,8 @@ def moe_gemm_a8w4(
     ``zero_padded_N`` declares zero trailing weights and bias. The narrow
     gfx1250 FC1 shortcut requires finite inputs/scales and positive static
     quant scales. It retains the physical output width.
+    ``zero_padded_K`` declares zero weight K padding for the primary gfx1250
+    FC1 path. It retains matrix K and activation/scale descriptors.
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
@@ -634,6 +638,47 @@ def moe_gemm_a8w4(
     )
     # The last compute CTA fills the omitted tile's zero FP8 output.
     # Keep N and the output allocation at their physical padded widths.
+    weight_k_limit = 0
+    if (
+        zero_padded_K == 2880
+        and use_gluon
+        and get_arch() == "gfx1250"
+        and block_m == 16
+        and row_tile_factor == 2
+        and M == 672
+        and N == 3072
+        and K == 2944
+        and apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["num_ctas"] == 1
+        and config["persistent_iters"] == 1
+        and config["split_k"] == 1
+        and config["block_m"] == 16
+        and config["block_n"] == 128
+        and config["block_k"] == 128
+        and config["num_buffers"] == 3
+        and config["num_warps"] == 4
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and not x_has_mx
+        and x.dtype == torch.float8_e4m3fn
+        and y_ptr.dtype == torch.float8_e4m3fn
+        and x.stride(0) == 2944
+        and w.stride(2) == 24576
+        and w.stride(0) == 4718592
+        and stride_y_m == 1536
+        and stride_y_n == 1
+        and gammas is None
+        and scatter_indx is None
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+        and x_static_scale is not None
+        and quant_static_scale is not None
+    ):
+        weight_k_limit = zero_padded_K
     # pid grid
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
@@ -782,6 +827,7 @@ def moe_gemm_a8w4(
                 and N % 8 == 0
             ),
             ZERO_PAD_N=zero_pad_n,
+            WEIGHT_K_LIMIT=weight_k_limit,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
