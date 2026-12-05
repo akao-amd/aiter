@@ -50,6 +50,7 @@ class LaunchAudit:
                 primary_split=self.row.get("primary_split", False),
                 num_stages=kwargs["num_stages"],
                 num_warps=kwargs["num_warps"],
+                seq_lens_dtype=str(kwargs["seq_lens_ptr"].dtype),
             )
             return launch(**kwargs)
 
@@ -82,9 +83,16 @@ def assert_audit(observed, slots, enabled):
     assert observed["harness:reduce_launch"]["segments"] == wanted, observed
 
 
-def validate_real(ua, *, slots, live, context, use_sinks, ref):
+def validate_real(
+    ua, *, slots, live, context, use_sinks, ref, seq_lens_dtype=torch.int64
+):
     kwargs, lengths = sweep.make_case(
-        live, context, ua.e4m3_dtype, padded_slots=slots - live, use_sinks=use_sinks
+        live,
+        context,
+        ua.e4m3_dtype,
+        padded_slots=slots - live,
+        use_sinks=use_sinks,
+        seq_lens_dtype=seq_lens_dtype,
     )
     fp32 = sweep.reference(kwargs, lengths, ref)
     stock = torch.empty_like(kwargs["out"])
@@ -116,6 +124,10 @@ def validate_real(ua, *, slots, live, context, use_sinks, ref):
         with steer(ua, dict(name="stock", producer="default"), stock_observed):
             ua.unified_attention(**dict(kwargs, out=graph_stock))
         assert_audit(stock_observed, slots, False)
+        for audit in (observed, stock_observed):
+            assert audit["harness:producer_launch"]["seq_lens_dtype"] == str(
+                seq_lens_dtype
+            )
         replay_parity = sweep.check(kwargs["out"], graph_stock)
         kwargs["q"].view(torch.uint8).bitwise_xor_(0x80)
         records.append(
@@ -126,6 +138,7 @@ def validate_real(ua, *, slots, live, context, use_sinks, ref):
                 context=context,
                 sinks=use_sinks,
                 primary_split=enabled,
+                seq_lens_dtype=str(seq_lens_dtype),
                 eager_parity=parity,
                 replay_parity=replay_parity,
                 launch_configs=observed,
@@ -135,19 +148,29 @@ def validate_real(ua, *, slots, live, context, use_sinks, ref):
     return records
 
 
-def validate_edges(ua, *, enabled, use_sinks, ref):
+def validate_edges(ua, *, enabled, use_sinks, ref, seq_lens_dtype=torch.int64):
     row = dict(
         name="split2" if enabled else "stock", producer="default", primary_split=enabled
     )
     with patch.object(sweep, "steer", steer):
         result = sweep.graph_correctness(
-            ua, row, ua.e4m3_dtype, ref, use_sinks=use_sinks, padded_slots=160
+            ua,
+            row,
+            ua.e4m3_dtype,
+            ref,
+            use_sinks=use_sinks,
+            padded_slots=160,
+            seq_lens_dtype=seq_lens_dtype,
         )
     assert result["status"] == "pass", result
     assert result["padded_slots"] == 160
     for phase in result["phases"]:
         assert_audit(phase["stock_launch_configs"], 168, False)
         assert_audit(phase["candidate_launch_configs"], 168, enabled)
+        for name in ("stock_launch_configs", "candidate_launch_configs"):
+            assert phase[name]["harness:producer_launch"]["seq_lens_dtype"] == str(
+                seq_lens_dtype
+            )
     return dict(primary_split=enabled, **result)
 
 
@@ -169,30 +192,38 @@ def main():
 
     save()
     with torch.no_grad():
-        for slots, live, context in ((168, 168, 32768), (48, 44, 131072)):
-            for use_sinks in (True, False):
-                result["rows"].extend(
-                    validate_real(
-                        ua,
-                        slots=slots,
-                        live=live,
-                        context=context,
-                        use_sinks=use_sinks,
-                        ref=ref,
+        for seq_lens_dtype in (torch.int64, torch.int32):
+            for slots, live, context in ((168, 168, 32768), (48, 44, 131072)):
+                for use_sinks in (True, False):
+                    result["rows"].extend(
+                        validate_real(
+                            ua,
+                            slots=slots,
+                            live=live,
+                            context=context,
+                            use_sinks=use_sinks,
+                            ref=ref,
+                            seq_lens_dtype=seq_lens_dtype,
+                        )
                     )
-                )
-                save()
-        for enabled in (False, True):
-            for use_sinks in (True, False):
-                result["edge_rows"].append(
-                    validate_edges(ua, enabled=enabled, use_sinks=use_sinks, ref=ref)
-                )
-                save()
+                    save()
+            for enabled in (False, True):
+                for use_sinks in (True, False):
+                    result["edge_rows"].append(
+                        validate_edges(
+                            ua,
+                            enabled=enabled,
+                            use_sinks=use_sinks,
+                            ref=ref,
+                            seq_lens_dtype=seq_lens_dtype,
+                        )
+                    )
+                    save()
     result["completed"] = True
     save()
     print(
         json.dumps(
-            dict(brief="v1", amendment=1, status="pass", real_rows=8, edge_rows=4)
+            dict(brief="v1", amendment=1, status="pass", real_rows=16, edge_rows=8)
         ),
         flush=True,
     )

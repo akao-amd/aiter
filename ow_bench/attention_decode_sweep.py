@@ -121,7 +121,15 @@ def steer(ua, row, observed):
 
 
 def make_case(
-    batch, context, fp8, *, edges=False, use_sinks=True, seed=1205, padded_slots=0
+    batch,
+    context,
+    fp8,
+    *,
+    edges=False,
+    use_sinks=True,
+    seed=1205,
+    padded_slots=0,
+    seq_lens_dtype=torch.int32,
 ):
     device = torch.device("cuda", 0)
     torch.manual_seed(seed)
@@ -157,7 +165,7 @@ def make_case(
     permutation = torch.randperm(pages, device=device)
     block_table[:batch] = block_table[:batch, permutation]
     seq_lens = torch.tensor(
-        lengths + [0] * (slots - batch), dtype=torch.int32, device=device
+        lengths + [0] * (slots - batch), dtype=seq_lens_dtype, device=device
     )
     cu_q = torch.tensor(
         list(range(batch + 1)) + [batch] * (slots - batch),
@@ -415,9 +423,24 @@ def edge_phase(
     return record
 
 
-def graph_correctness(ua, row, fp8, ref_paged_attn, *, use_sinks=True, padded_slots=2):
+def graph_correctness(
+    ua,
+    row,
+    fp8,
+    ref_paged_attn,
+    *,
+    use_sinks=True,
+    padded_slots=2,
+    seq_lens_dtype=torch.int32,
+):
     kwargs, lengths = make_case(
-        8, 2049, fp8, edges=True, use_sinks=use_sinks, padded_slots=padded_slots
+        8,
+        2049,
+        fp8,
+        edges=True,
+        use_sinks=use_sinks,
+        padded_slots=padded_slots,
+        seq_lens_dtype=seq_lens_dtype,
     )
     phases = [
         edge_phase(
@@ -457,6 +480,7 @@ def graph_correctness(ua, row, fp8, ref_paged_attn, *, use_sinks=True, padded_sl
         "padded_slots": len(kwargs["seqused_k"]) - len(lengths),
         "page_tail_replay": True,
         "strided_query": True,
+        "seq_lens_dtype": str(kwargs["seqused_k"].dtype),
         "nonunit_scales": True,
         "sinks": use_sinks,
         "phases": phases,
