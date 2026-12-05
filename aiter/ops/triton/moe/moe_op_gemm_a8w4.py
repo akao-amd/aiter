@@ -414,7 +414,7 @@ def moe_gemm_a8w4(
     gfx1250 FC1 shortcut requires finite inputs/scales and positive static
     quant scales. It retains the physical output width.
     ``zero_padded_K`` declares zero trailing weight columns. The narrow
-    gfx1250 FC2 shortcut retains matrix K and scale storage. Inputs and
+    gfx1250 FC1/FC2 shortcuts retain matrix K and scale storage. Inputs and
     scales must be finite. Other shapes use the full weight descriptor.
     """
     if backend is None:
@@ -640,9 +640,49 @@ def moe_gemm_a8w4(
     )
     # The last compute CTA fills the omitted tile's zero FP8 output.
     # Keep N and the output allocation at their physical padded widths.
-    # pid grid
     weight_k_limit = 0
     if (
+        zero_padded_K == 2880
+        and use_gluon
+        and get_arch() == "gfx1250"
+        and block_m == 16
+        and row_tile_factor == 2
+        and M == 672
+        and N == 3072
+        and K == 2944
+        and apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["num_ctas"] == 1
+        and config["persistent_iters"] == 1
+        and config["split_k"] == 1
+        and config["block_m"] == 16
+        and config["block_n"] == 128
+        and config["block_k"] == 128
+        and config["num_buffers"] == 3
+        and config["num_warps"] == 4
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and not x_has_mx
+        and x.dtype == torch.float8_e4m3fn
+        and y_ptr.dtype == torch.float8_e4m3fn
+        and x.stride(0) == 2944
+        and w.stride(1) == 24576
+        and w.stride(2) == 1
+        and w.stride(0) == 4718592
+        and stride_y_m == 1536
+        and stride_y_n == 1
+        and gammas is None
+        and scatter_indx is None
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+        and x_static_scale is not None
+        and quant_static_scale is not None
+    ):
+        weight_k_limit = zero_padded_K
+    elif (
         zero_padded_K == 1440
         and use_gluon
         and get_arch() == "gfx1250"
