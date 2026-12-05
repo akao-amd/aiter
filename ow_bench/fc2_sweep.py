@@ -28,8 +28,15 @@ def candidates(args):
         lds = buffers * (16 * (bk + 16) + bn * bk // 2 + bn * bk // 32 + 1024)
         lds += 16 * (bn + 8) * 2 + 4096
         if lds <= args.max_lds_kib * 1024:
-            result.append(dict(block_n=bn, block_k=bk, num_buffers=buffers,
-                               num_warps=warps, waves_per_eu=waves))
+            result.append(
+                dict(
+                    block_n=bn,
+                    block_k=bk,
+                    num_buffers=buffers,
+                    num_warps=warps,
+                    waves_per_eu=waves,
+                )
+            )
     random.Random(1205).shuffle(result)
     return result
 
@@ -43,11 +50,17 @@ def parse_args():
     parser.add_argument("--waves", nargs="+", type=int, required=True)
     parser.add_argument("--max-lds-kib", type=int, default=128)
     parser.add_argument("--batch", type=int, default=168)
-    parser.add_argument("--patterns", nargs="+", default=["random", "skewed", "concentrated"],
-                        choices=["random", "uniform", "tied", "skewed", "concentrated"])
+    parser.add_argument(
+        "--patterns",
+        nargs="+",
+        default=["random", "skewed", "concentrated"],
+        choices=["random", "uniform", "tied", "skewed", "concentrated"],
+    )
     parser.add_argument("--pool", type=int, default=4)
     parser.add_argument("--graph-calls", type=int, default=48)
     parser.add_argument("--replays", type=int, default=5)
+    parser.add_argument("--timing-patterns", nargs="+")
+    parser.add_argument("--require-exact", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--describe", action="store_true")
     args = parser.parse_args()
@@ -67,6 +80,9 @@ def parse_args():
         parser.error("graph calls must be a multiple of pool size")
     if args.batch > 256:
         parser.error("this harness checks BM16 decode batches up to 256")
+    args.timing_patterns = args.timing_patterns or [args.patterns[0]]
+    if any(name not in args.patterns for name in args.timing_patterns):
+        parser.error("timing patterns must also be present in --patterns")
     return args
 
 
@@ -74,8 +90,12 @@ def main():
     args = parse_args()
     grid = candidates(args)
     if args.describe:
-        print(json.dumps(dict(brief="v1", shape=[args.batch * 4, 2880, 1536],
-                              candidates=grid), indent=2))
+        print(
+            json.dumps(
+                dict(brief="v1", shape=[args.batch * 4, 2880, 1536], candidates=grid),
+                indent=2,
+            )
+        )
         return
 
     import torch
@@ -89,7 +109,9 @@ def main():
     if get_arch() not in ("gfx1250", "gfx1250-strict"):
         raise RuntimeError("FC2 sweep requires gfx1250")
     if args.output.exists():
-        raise FileExistsError("Use a new output path; previous measurements are preserved")
+        raise FileExistsError(
+            "Use a new output path; previous measurements are preserved"
+        )
     mod = importlib.import_module("aiter.ops.triton.moe.moe_op_gemm_a8w4")
     routing_mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
     # Match the serving path and the existing real-shape tests.
@@ -100,21 +122,26 @@ def main():
 
     def make_weight(seed, keep_reference=False):
         gen = torch.Generator(device="cuda").manual_seed(seed)
-        raw = torch.randint(0, 256, (128, 3072, 768), device="cuda",
-                            dtype=torch.uint8, generator=gen)
+        raw = torch.randint(
+            0, 256, (128, 3072, 768), device="cuda", dtype=torch.uint8, generator=gen
+        )
         raw[:, 2880:, :] = 0
         raw[:, :, 720:] = 0
-        scales = torch.randint(120, 125, (128, 3072, 48), device="cuda",
-                               dtype=torch.uint8, generator=gen)
-        bias = torch.randn((128, 2880), device="cuda", dtype=torch.float32,
-                           generator=gen) * 0.01
+        scales = torch.randint(
+            120, 125, (128, 3072, 48), device="cuda", dtype=torch.uint8, generator=gen
+        )
+        bias = (
+            torch.randn((128, 2880), device="cuda", dtype=torch.float32, generator=gen)
+            * 0.01
+        )
         reference = None
         if keep_reference:
             reference = upcast_from_mxfp(raw, scales, torch.bfloat16, axis=-1)
             reference = reference[:, :2880, :].transpose(-1, -2)
         weight = moe_weight_decode_view(moe_shuffle_weight(raw, 128))[:, :, :180]
-        ws, layout = shuffle_scale_moe(scales.transpose(-1, -2), scale_kwidth=4,
-                                       return_layout=True)
+        ws, layout = shuffle_scale_moe(
+            scales.transpose(-1, -2), scale_kwidth=4, return_layout=True
+        )
         return (weight, ws[:, :, :90], bias, layout), reference
 
     weights = []
@@ -128,8 +155,15 @@ def main():
     def make_case(pattern):
         _, scale, rd, scatter = make_inputs(args.batch, pattern)
         gen = torch.Generator(device="cuda").manual_seed(9000 + args.batch)
-        x = torch.randn((args.batch * 4, 1536), device="cuda",
-                        dtype=torch.bfloat16, generator=gen) * 0.1
+        x = (
+            torch.randn(
+                (args.batch * 4, 1536),
+                device="cuda",
+                dtype=torch.bfloat16,
+                generator=gen,
+            )
+            * 0.1
+        )
         x[:, 1440:] = 0
         x = (x.float() / scale).to(torch.float8_e4m3fn)
         return x, scale, rd, scatter
@@ -138,29 +172,48 @@ def main():
         w, ws, bias, layout = weight
         x, scale, rd, scatter = case
         return mod.moe_gemm_a8w4(
-            x, w, None, ws, scale, None, bias, rd,
+            x,
+            w,
+            None,
+            ws,
+            scale,
+            None,
+            bias,
+            rd,
             scatter_indx=scatter if scatter_output else None,
-            gammas=rd.gate_scal, swizzle_mx_scale=layout,
-            out_dtype=torch.bfloat16, preshuffled=True, backend="gluon",
+            gammas=rd.gate_scal,
+            swizzle_mx_scale=layout,
+            out_dtype=torch.bfloat16,
+            preshuffled=True,
+            backend="gluon",
         )
 
     cases = {name: make_case(name) for name in args.patterns}
-    stock = {name: [call(weights[0], case, scatter) for scatter in (False, True)]
-             for name, case in cases.items()}
+    stock_banks = {
+        name: [
+            [call(weight, case, scatter) for scatter in (False, True)]
+            for weight in weights
+        ]
+        for name, case in cases.items()
+    }
+    stock = {name: banks[0] for name, banks in stock_banks.items()}
     references = {}
     for name, case in cases.items():
         x, scale, rd, scatter = case
-        stage = mod.moe_gemm_torch(x.float() * scale, reference_weight,
-                                    weights[0][2], rd, gammas=rd.gate_scal)
+        stage = mod.moe_gemm_torch(
+            x.float() * scale, reference_weight, weights[0][2], rd, gammas=rd.gate_scal
+        )
         stage = stage.to(torch.bfloat16)
         final = stage[scatter.long().view(-1, 4)].float().sum(1).to(torch.bfloat16)
         references[name] = (stage, final)
         for actual, expected in zip(stock[name], references[name]):
-            torch.testing.assert_close(actual.float(), expected.float(), rtol=0.02, atol=0.02)
+            torch.testing.assert_close(
+                actual.float(), expected.float(), rtol=0.02, atol=0.02
+            )
     del reference_weight
 
-    def bench(scatter_output):
-        case = cases[args.patterns[0]]
+    def bench(scatter_output, pattern):
+        case = cases[pattern]
         for weight in weights:
             call(weight, case, scatter_output)
         torch.cuda.synchronize()
@@ -173,29 +226,53 @@ def main():
             out.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        torch.testing.assert_close(outputs[0].float(),
-                                   stock[args.patterns[0]][int(scatter_output)].float(),
-                                   rtol=0.02, atol=0.02)
+        for bank in range(args.pool):
+            expected = stock_banks[pattern][bank][int(scatter_output)]
+            torch.testing.assert_close(
+                outputs[bank].float(), expected.float(), rtol=0.02, atol=0.02
+            )
+            if args.require_exact:
+                assert torch.equal(
+                    outputs[bank].view(torch.uint8), expected.view(torch.uint8)
+                )
         for _ in range(3):
             graph.replay()
         torch.cuda.synchronize()
         values = []
         for _ in range(args.replays):
-            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
+                enable_timing=True
+            )
             start.record()
             graph.replay()
             end.record()
             end.synchronize()
             values.append(start.elapsed_time(end) * 1000 / args.graph_calls)
-        return sorted(values)[len(values) // 2]
+        return dict(median_us=sorted(values)[len(values) // 2], samples_us=values)
+
+    def time_pair():
+        timings = {}
+        for pattern in args.timing_patterns:
+            stage, final = bench(False, pattern), bench(True, pattern)
+            timings[pattern] = dict(
+                stage_us=stage["median_us"],
+                final_us=final["median_us"],
+                stage_samples_us=stage["samples_us"],
+                final_samples_us=final["samples_us"],
+            )
+        first = timings[args.timing_patterns[0]]
+        return dict(first, timing_patterns=timings)
 
     def configured(candidate):
         def get_config(*pos, **kw):
             config = stock_config(*pos, **kw)
             if pos[1:3] == (2880, 1536):
                 config.update(candidate)
-                config["num_buffers"] = min(config["num_buffers"], 1536 // config["block_k"])
+                config["num_buffers"] = min(
+                    config["num_buffers"], 1536 // config["block_k"]
+                )
             return config
+
         return get_config
 
     def save(record):
@@ -204,10 +281,16 @@ def main():
         print(json.dumps(record), flush=True)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    common = dict(brief="v1", batch=args.batch, shape=[args.batch * 4, 2880, 1536],
-                  pool=args.pool, torch=torch.__version__, triton=triton.__version__,
-                  config=stock_config(args.batch * 4, 2880, 1536, next(iter(cases.values()))[2]))
-    save(dict(common, kind="baseline_before", stage_us=bench(False), final_us=bench(True)))
+    common = dict(
+        brief="v1",
+        batch=args.batch,
+        shape=[args.batch * 4, 2880, 1536],
+        pool=args.pool,
+        torch=torch.__version__,
+        triton=triton.__version__,
+        config=stock_config(args.batch * 4, 2880, 1536, next(iter(cases.values()))[2]),
+    )
+    save(dict(common, kind="baseline_before", **time_pair()))
     for candidate in grid:
         record = dict(common, candidate=candidate, kind="candidate")
         try:
@@ -217,17 +300,29 @@ def main():
                     for idx, scatter in enumerate((False, True)):
                         actual = call(weights[0], case, scatter)
                         for target in (stock[name][idx], references[name][idx]):
-                            torch.testing.assert_close(actual.float(), target.float(), rtol=0.02, atol=0.02)
+                            torch.testing.assert_close(
+                                actual.float(), target.float(), rtol=0.02, atol=0.02
+                            )
+                        if args.require_exact:
+                            assert torch.equal(
+                                actual.view(torch.uint8),
+                                stock[name][idx].view(torch.uint8),
+                            )
                         diff = actual.float() - stock[name][idx].float()
-                        errors.append(dict(pattern=name, scatter=scatter,
-                                           max_abs=diff.abs().max().item(),
-                                           rms=diff.square().mean().sqrt().item(),
-                                           exact=torch.equal(actual, stock[name][idx])))
-                record.update(status="pass", errors=errors, stage_us=bench(False), final_us=bench(True))
+                        errors.append(
+                            dict(
+                                pattern=name,
+                                scatter=scatter,
+                                max_abs=diff.abs().max().item(),
+                                rms=diff.square().mean().sqrt().item(),
+                                exact=torch.equal(actual, stock[name][idx]),
+                            )
+                        )
+                record.update(status="pass", errors=errors, **time_pair())
         except Exception as error:
             record.update(status="fail", error=str(error)[:4000])
         save(record)
-    save(dict(common, kind="baseline_after", stage_us=bench(False), final_us=bench(True)))
+    save(dict(common, kind="baseline_after", **time_pair()))
 
 
 if __name__ == "__main__":
