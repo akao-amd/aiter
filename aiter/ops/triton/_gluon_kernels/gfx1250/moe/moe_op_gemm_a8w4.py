@@ -1166,13 +1166,28 @@ def _moe_gemm_a8w4_decode(
             oob_idx = num_tokens
         offs_x_m = BLOCK_M * block_id + gl.arange(0, BLOCK_M, layout=IDX_LAYOUT)
         mask_idx = offs_x_m < M
-        offs_x_m = offs_x_m % M
+        if not SOURCE_FP8_GATHER:
+            offs_x_m = offs_x_m % M
         GatherIndx += start_m
         if SOURCE_FP8_GATHER:
-            offs_x_m = gl.load(GatherIndx + offs_x_m).to(gl.int32) // N_EXPTS_ACT
+            offs_x_m = (
+                gl.load(GatherIndx + offs_x_m, mask=mask_idx, other=0).to(gl.int32)
+                // N_EXPTS_ACT
+            )
         else:
             offs_x_m = gl.load(GatherIndx + offs_x_m) // N_EXPTS_ACT
         offs_x_m = gl.where(mask_idx, offs_x_m, oob_idx)
+        if SOURCE_FP8_GATHER:
+            # Each index register is uniform within its wave. Keep the TDM
+            # coordinates in scalar registers before the K pipeline.
+            offs_x_m = gl.inline_asm_elementwise(
+                "v_readfirstlane_b32 $0, $1;",
+                constraints="=s,v",
+                args=[offs_x_m],
+                dtype=gl.int32,
+                is_pure=True,
+                pack=1,
+            )
 
     W_K_DIVISOR: gl.constexpr = 2
     NATIVE_BLOCK_K_W: gl.constexpr = BLOCK_K // W_K_DIVISOR
