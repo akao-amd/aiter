@@ -35,6 +35,7 @@ from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
+_GPT_OSS_MOE_DIRECT_BIAS = os.environ.get("AITER_GPT_OSS_MOE_DIRECT_BIAS", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -730,6 +731,43 @@ def moe_gemm_a8w4(
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
             ROW_TILE_FACTOR=row_tile_factor,
+            DIRECT_BIAS=(
+                _GPT_OSS_MOE_DIRECT_BIAS
+                and M == 672
+                and routing_data.n_expts_tot == 128
+                and routing_data.n_expts_act == 4
+                and config["num_warps"] == 4
+                and config["num_ctas"] == 1
+                and config["split_k"] == 1
+                and preshuffled
+                and swizzle_mx_scale == "GFX1250_SCALE"
+                and not x_has_mx
+                and gather_indx is None
+                and ep_scatter is None
+                and gate_valid is None
+                and bias is not None
+                and bias.dtype == torch.float32
+                and bias.shape == (128, N)
+                and bias.stride(-1) == 1
+                and not can_overflow_int32(bias)
+                and stride_y_n == 1
+                and (
+                    (
+                        N == 3072
+                        and K == 2944
+                        and apply_swiglu_matmul
+                        and row_tile_factor == 2
+                        and y_ptr.dtype == torch.float8_e4m3fn
+                    )
+                    or (
+                        N == 2880
+                        and K == 1536
+                        and not apply_swiglu_matmul
+                        and row_tile_factor == 1
+                        and y_ptr.dtype == torch.bfloat16
+                    )
+                )
+            ),
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(

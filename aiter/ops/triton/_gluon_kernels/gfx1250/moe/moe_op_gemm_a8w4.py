@@ -33,7 +33,8 @@ _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
 )
 
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(
-    "_moe_gemm_a8w4_decode", _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR"]
+    "_moe_gemm_a8w4_decode",
+    _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR", "DIRECT_BIAS"],
 )
 
 # The persistent decode kernel has no EP_SCATTER epilogue (its writeback sits
@@ -966,9 +967,13 @@ def _moe_gemm_a8w4_decode(
     # Row extent of the combine window, so an out-of-range index is droppable.
     Y_ROWS=0,
     ROW_TILE_FACTOR: gl.constexpr = 1,
+    DIRECT_BIAS: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if DIRECT_BIAS:
+        gl.static_assert(num_warps == 4 and B is not None)
+        gl.static_assert(B.dtype.element_ty == gl.float32)
     MX_PACK_DIVISOR: gl.constexpr = 32
 
     if is_x_microscaled and X_SCALE_TDM:
@@ -1542,7 +1547,7 @@ def _moe_gemm_a8w4_decode(
             )
 
     # bias
-    if B is not None:
+    if B is not None and not DIRECT_BIAS:
         BPtrs = B + expt_id * stride_b_e
         SHARED_LAYOUT_BIAS: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, [1, 0])
         bias_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
@@ -1617,10 +1622,26 @@ def _moe_gemm_a8w4_decode(
         acc = acc * gl.load(X_static_scale)
 
     if B is not None:
-        gl.amd.gfx1250.tdm.async_wait(0)
-        bias = bias_buffer.reshape((BLOCK_N,)).load(
-            layout=gl.SliceLayout(0, WMMA_LAYOUT)
-        )
+        if DIRECT_BIAS:
+            # Load adjacent FP32 values, then broadcast in the matrix layout.
+            bias_offsets = gl.arange(
+                0, BLOCK_N, layout=gl.BlockedLayout([4], [32], [4], [0])
+            )
+            bias_base = (
+                B + expt_id.to(index_type) * stride_b_e + pid_n.to(index_type) * BLOCK_N
+            )
+            bias = gl.amd.gfx1250.buffer_load(
+                bias_base,
+                bias_offsets,
+                mask=pid_n * BLOCK_N + bias_offsets < N,
+                other=0.0,
+            )
+            bias = gl.convert_layout(bias, gl.SliceLayout(0, WMMA_LAYOUT))
+        else:
+            gl.amd.gfx1250.tdm.async_wait(0)
+            bias = bias_buffer.reshape((BLOCK_N,)).load(
+                layout=gl.SliceLayout(0, WMMA_LAYOUT)
+            )
         acc = acc + bias[None, :]
 
     if APPLY_SWIGLU:
