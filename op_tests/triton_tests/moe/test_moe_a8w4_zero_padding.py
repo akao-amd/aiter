@@ -4,6 +4,9 @@
 
 import importlib
 from functools import partial
+from unittest.mock import patch
+
+from ow_bench.b8_audit import audit_flags
 
 import pytest
 import torch
@@ -42,6 +45,8 @@ def weights(request):
 @pytest.fixture
 def launch_audit(monkeypatch):
     mod = importlib.import_module("aiter.ops.triton.moe.moe_op_gemm_a8w4")
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", True)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", True)
     kernel = mod._moe_gemm_a8w4_decode_gluon
     original = mod.moe_gemm_a8w4
     state = dict(expected=False, actual=[], eligible_calls=0)
@@ -52,6 +57,11 @@ def launch_audit(monkeypatch):
 
             def checked(*args, **kwargs):
                 bound = dict(zip(kernel.arg_names, args)) | kwargs
+                audit_flags(
+                    bound,
+                    mod._GPT_OSS_SPARSE_FC1_WMMA,
+                    mod._GPT_OSS_SPARSE_FC1_EPILOGUE,
+                )
                 if bound["APPLY_SWIGLU"]:
                     actual = bound["ZERO_PAD_N"]
                     assert actual == state["expected"]
@@ -249,4 +259,53 @@ def test_nonzero_tail_without_declaration(monkeypatch, weights, launch_audit):
     assert_exact(graph_up, expected_up)
     assert_exact(graph_final, expected_final)
     assert not any(launch_audit["actual"])
+    graph.reset()
+
+
+@pytest.mark.parametrize(
+    "sparse_wmma,sparse_epilogue",
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+@pytest.mark.parametrize("low,high", [(16, 17), (32, 33)])
+def test_b8_sparse_zero_tail_interaction(
+    monkeypatch, weights, launch_audit, sparse_wmma, sparse_epilogue, low, high
+):
+    if get_arch() != "gfx1250":
+        pytest.skip("B8 sparse zero-tail interaction requires gfx1250")
+    disable_tdm_gather(monkeypatch)
+    mod = importlib.import_module("aiter.ops.triton.moe.moe_op_gemm_a8w4")
+    monkeypatch.setattr(mod, "_32K_MOE_UP_ROW_TILES", True)
+    states = {count: boundary_inputs(count) for count in (low, high)}
+    case = boundary_inputs(low)
+    padded = partial(mod.moe_gemm_a8w4, zero_padded_N=2880)
+    with patch.object(mod, "_GPT_OSS_SPARSE_FC1_WMMA", sparse_wmma), patch.object(
+        mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", sparse_epilogue
+    ):
+        warm = up(padded, case, weights)
+        down(mod.moe_gemm_a8w4, warm, case, weights, False)
+        down(mod.moe_gemm_a8w4, warm, case, weights, True)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay_up = up(padded, case, weights)
+            replay_down = down(mod.moe_gemm_a8w4, replay_up, case, weights, False)
+            replay_final = down(mod.moe_gemm_a8w4, replay_up, case, weights, True)
+    for count in (low, high, low, high, low):
+        copy_routing_case(case, states[count])
+        with patch.object(mod, "_GPT_OSS_SPARSE_FC1_WMMA", True), patch.object(
+            mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", True
+        ):
+            expected_up = up(mod.moe_gemm_a8w4, case, weights)
+            expected_down = down(mod.moe_gemm_a8w4, expected_up, case, weights, False)
+            expected_final = down(mod.moe_gemm_a8w4, expected_up, case, weights, True)
+        for output in (replay_up, replay_down, replay_final):
+            output.view(torch.uint8).fill_(0x7F)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.count_nonzero(replay_up[:, 1472:].view(torch.uint8)).item() == 0
+        for actual, expected in zip(
+            (replay_up, replay_down, replay_final),
+            (expected_up, expected_down, expected_final),
+        ):
+            assert_exact(actual, expected)
     graph.reset()
