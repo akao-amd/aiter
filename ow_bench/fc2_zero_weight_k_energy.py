@@ -35,6 +35,7 @@ def parse_args():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--power-output", type=Path)
     parser.add_argument("--describe", action="store_true")
+    parser.add_argument("--fc2-activation-cache", action="store_true")
     args = parser.parse_args()
     if min(args.pool, args.calls, args.rounds) < 1 or args.calls % args.pool:
         parser.error("Pool/calls/rounds must be positive; calls a multiple of pool")
@@ -46,6 +47,21 @@ def parse_args():
 
 
 def candidate_configs(args):
+    if args.fc2_activation_cache:
+        return [
+            dict(
+                block_m=16,
+                block_n=256,
+                block_k=256,
+                num_buffers=2,
+                num_warps=4,
+                row_tile_factor=1,
+                weight_k_limit=1440,
+                cache_activations=enabled,
+                persistent_iters=2 if enabled else 1,
+            )
+            for enabled in (False, True)
+        ]
     return [
         dict(
             block_m=16,
@@ -67,13 +83,17 @@ def work_proxy(hist, candidate):
     return dict(
         active_experts=sum(count > 0 for count in hist),
         compute_row_tiles=tiles,
-        compute_ctas=tiles * 12,
+        compute_ctas=tiles * 12 // candidate.get("persistent_iters", 1),
         padded_matrix_rows=tiles * 16,
         padded_k=1536,
         weight_read_k=weight_k,
         matrix_flops_proxy=2 * tiles * 16 * 2880 * 1536,
         weight_bytes_proxy=tiles * 2880 * weight_k // 2,
         weight_scale_bytes_proxy=tiles * 2880 * 1536 // 32,
+        activation_bytes_proxy=sum(hist)
+        * 1536
+        * 12
+        // candidate.get("persistent_iters", 1),
     )
 
 
@@ -89,7 +109,11 @@ def main():
                     brief="v1 + Amendment 1",
                     batch=168,
                     candidates=configs,
-                    candidate_set="zero_weight_K_B8",
+                    candidate_set=(
+                        "activation_cache_B11zk"
+                        if args.fc2_activation_cache
+                        else "zero_weight_K_B8"
+                    ),
                     operation=args.operation,
                     phase_seconds=args.seconds,
                     exclusive="gpus: 1x",
@@ -105,7 +129,10 @@ def main():
     import triton
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
+    if args.fc2_activation_cache:
+        from ow_bench.fc2_activation_cache_audit import LaunchAudit
+    else:
+        from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
     from ow_bench.power_sample import PowerSampler
     from op_tests.triton_tests.moe.test_moe_a8w4_up_row_tiles import (
         assert_exact,
@@ -128,6 +155,8 @@ def main():
     rd = next(iter(cases.values()))[2]
     baseline = stock_config(672, 2880, 1536, rd)
     baseline_effective = dict(baseline, row_tile_factor=1, weight_k_limit=0)
+    if args.fc2_activation_cache:
+        baseline_effective.update(weight_k_limit=1440, cache_activations=False)
     assert tuple(
         baseline_effective[key]
         for key in ("block_m", "block_n", "block_k", "num_buffers", "num_warps")
@@ -160,13 +189,36 @@ def main():
     def configured(candidate=None):
         nonlocal padding_decl
         effective = dict(baseline_effective)
-        effective["weight_k_limit"] = candidate["weight_k_limit"] if candidate else 0
-        audit = LaunchAudit(kernel, effective)
+        effective["weight_k_limit"] = (
+            candidate["weight_k_limit"]
+            if candidate
+            else baseline_effective["weight_k_limit"]
+        )
+        if args.fc2_activation_cache:
+            effective["cache_activations"] = (
+                candidate["cache_activations"] if candidate else False
+            )
+            effective["persistent_iters"] = 2 if effective["cache_activations"] else 1
+            audit = LaunchAudit(effective)
+        else:
+            audit = LaunchAudit(kernel, effective)
         previous_decl = padding_decl
         padding_decl = effective["weight_k_limit"] or None
         try:
-            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
-                yield effective, audit
+            if args.fc2_activation_cache:
+                with patch.object(
+                    mod, "_moe_gemm_a8w4_decode_gluon", audit.wrap(kernel)
+                ), patch.object(
+                    mod,
+                    "_moe_gemm_a8w4_decode_persistent_gluon",
+                    audit.wrap(mod._moe_gemm_a8w4_decode_persistent_gluon, True),
+                ), patch.object(
+                    mod, "_GPT_OSS_FC2_ACTIVATION_CACHE", effective["cache_activations"]
+                ):
+                    yield effective, audit
+            else:
+                with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
+                    yield effective, audit
         finally:
             padding_decl = previous_decl
 
@@ -288,7 +340,12 @@ def main():
         for round_id in range(args.rounds):
             rng.shuffle(schedule)
             for pattern, candidate in schedule:
-                name = f"r{round_id}_{pattern}_wk{candidate['weight_k_limit']}"
+                variant = (
+                    f"cache{int(candidate['cache_activations'])}"
+                    if args.fc2_activation_cache
+                    else f"wk{candidate['weight_k_limit']}"
+                )
+                name = f"r{round_id}_{pattern}_{variant}"
                 case, expected = cases[pattern], stock[pattern]
                 before = measure(case, expected, None, name + "_A1")
                 result = measure(case, expected, candidate, name + "_B")
@@ -302,7 +359,11 @@ def main():
                         round=round_id,
                         pattern=pattern,
                         candidate=candidate,
-                        candidate_set="zero_weight_K",
+                        candidate_set=(
+                            "activation_cache_B11zk"
+                            if args.fc2_activation_cache
+                            else "zero_weight_K"
+                        ),
                         work_proxy=work_proxy(histograms[pattern], candidate),
                         baseline_work_proxy=work_proxy(
                             histograms[pattern],
@@ -310,6 +371,10 @@ def main():
                                 block_n=baseline_effective["block_n"],
                                 block_k=baseline_effective["block_k"],
                                 row_tile_factor=baseline_effective["row_tile_factor"],
+                                weight_k_limit=baseline_effective["weight_k_limit"],
+                                persistent_iters=baseline_effective.get(
+                                    "persistent_iters", 1
+                                ),
                             ),
                         ),
                         operation=args.operation,

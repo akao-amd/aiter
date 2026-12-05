@@ -35,6 +35,10 @@ from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
+_GPT_OSS_FC2_ACTIVATION_CACHE = (
+    os.environ.get("AITER_GPT_OSS_FC2_ACTIVATION_CACHE", "0") == "1"
+)
+
 _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") == "1"
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
@@ -340,6 +344,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         "num_ctas": num_ctas,
         "ctas_per_cga": ctas_per_cga,
     }
+    if "activation_cache_iters" in cfg:
+        ret["activation_cache_iters"] = cfg["activation_cache_iters"]
     if "up_row_tiles" in cfg:
         ret["up_row_tiles"] = cfg["up_row_tiles"]
     return ret
@@ -673,6 +679,13 @@ def moe_gemm_a8w4(
         and quant_static_scale is None
     ):
         weight_k_limit = zero_padded_K
+    cache_activations = (
+        _GPT_OSS_FC2_ACTIVATION_CACHE
+        and weight_k_limit == 1440
+        and "activation_cache_iters" in config
+    )
+    if cache_activations:
+        config["persistent_iters"] = config["activation_cache_iters"]
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:
@@ -730,6 +743,8 @@ def moe_gemm_a8w4(
             PRESHUFFLED=preshuffled,
             CLAMP_BOUNDS=K % config["block_k"] != 0,
             N_ITERS=config["persistent_iters"],
+            WEIGHT_K_LIMIT=weight_k_limit if cache_activations else 0,
+            CACHE_ACTIVATIONS=cache_activations,
             num_warps=config["num_warps"],
             UPCAST_INDICES=should_upcast_indices(x, w, y_ptr),
             waves_per_eu=config["waves_per_eu"],
