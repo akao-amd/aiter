@@ -95,7 +95,9 @@ def test_other_backends_and_archs_do_not_opt_in(monkeypatch):
 def test_reduce_tiles_numerical_and_replay(monkeypatch, batch, context):
     if arch_info.get_arch() != "gfx1250":
         pytest.skip("gfx1250 reduction experiment")
-    from op_tests.triton_tests.attention.test_unified_attention import generate_data
+    from ow_bench.attention_decode_sweep import load_attention_reference
+
+    generate_data = load_attention_reference().generate_data
     from op_tests.triton_tests.attention.mha_test_utils import paged_decode_case
 
     case = paged_decode_case(
