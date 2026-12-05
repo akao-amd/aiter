@@ -243,7 +243,8 @@ def main():
             batch, context = shapes[point]
             kwargs, lengths = make_case(batch, context, e4m3_dtype)
             ref = reference(kwargs, lengths, ref_paged_attn)
-            ua.unified_attention(**kwargs)
+            with steer(ua, candidates(args.preset)[0], {}):
+                ua.unified_attention(**kwargs)
             check(kwargs["out"], ref)
             baseline_out = kwargs["out"].clone()
             for row in rows:
@@ -257,7 +258,8 @@ def main():
                     graph.replay()
                     check(kwargs["out"], ref)
                     del graph, buffers
-                    if observed.get("triton:kv_split", {}).get("NUM_SEGMENTS", 1) > 1:
+                    split = observed.get("triton:kv_split", observed.get("gluon:kv_split", {}))
+                    if split.get("NUM_SEGMENTS", 1) > 1:
                         producer_graph, buffers = capture(
                             lambda call_kwargs=kwargs: ua.unified_attention(**call_kwargs, skip_reduce=True), args.warmup)
                         producer = time_graph(producer_graph, args.repeats, args.inner)
