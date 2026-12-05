@@ -208,6 +208,13 @@ runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
 row to gfx1250 Gluon FP8 queries with 32 query heads and 4 KV heads. The row
 matches metadata slots, including graph padding. It is off by default.
+
+`AITER_UA_REGISTER_KV=1` enables an experimental gfx1250 producer for FP8
+page64 caches in the existing 5D shuffled layout. It accepts full decode
+with 32 query heads, 4 KV heads, head size64 and 48 or 168 metadata slots.
+The `attn_decode_2h_register_kv` Gluon row controls its launch. It uses the
+stock NHD split boundaries and the stock reduce, including FP8 output scale
+and clamp. Other calls keep their existing dispatch. The flag is off by default.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 

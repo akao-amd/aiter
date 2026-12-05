@@ -26,6 +26,13 @@ from aiter.ops.triton.utils.unified_attention_utils import (
     has_unified_attention_config,
 )
 
+try:
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_decode_2h import (
+        kernel_unified_attention_decode_2h_register_kv,
+    )
+except ImportError:
+    kernel_unified_attention_decode_2h_register_kv = None
+
 # gfx1250
 try:
     from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_3d import (
@@ -66,6 +73,7 @@ except:  # noqa: E722
 _GLUON_REDUCE_MAX_SEGMENTS = 8
 # BRIEF.md v1 + Amendment1: test lower split setup/merge work at the serving cap.
 _UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
+_UA_REGISTER_KV = os.environ.get("AITER_UA_REGISTER_KV", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -722,8 +730,21 @@ def unified_attention(
         if epilogue and not fused_2d_gate:
             _output_epilogue(out, final_out, output_gate, output_rows)
     else:
-        use_gluon_3d = is_3d_gluon_available(params, backend)
+        register_kv_decode = (
+            _UA_REGISTER_KV
+            and backend == "gluon"
+            and not epilogue
+            and decode_2h_register_kv_supported(params, 64, 2)
+            and has_unified_attention_config(
+                "attn_decode_2h_register_kv", backend="gluon"
+            )
+        )
+        use_gluon_3d = is_3d_gluon_available(params, backend) and not register_kv_decode
         split_params = params
+        if register_kv_decode:
+            # Keep the stock NHD split boundaries while reading the same bytes
+            # from the 5D cache. The shuffled generic path uses another split.
+            split_params = params._replace(shuffled_kv_cache=False)
         if use_gluon_3d and DEVICE_ARCH == "gfx950":
             split_params = _gfx950_split_params(params)
         config = get_unified_attention_config(
@@ -751,10 +772,18 @@ def unified_attention(
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
         # the Triton producer for this launch, chosen before its scratch is allocated
         split_decode = (
-            None
-            if use_gluon_3d
-            else _select_triton_split_decode(params, TILE_SIZE, NUM_SEGMENTS)
+            _unified_attention_decode_2h_register_kv
+            if register_kv_decode
+            else (
+                None
+                if use_gluon_3d
+                else _select_triton_split_decode(params, TILE_SIZE, NUM_SEGMENTS)
+            )
         )
+        if register_kv_decode and not decode_2h_register_kv_supported(
+            params, TILE_SIZE, NUM_SEGMENTS
+        ):
+            raise ValueError("Register KV decode needs a page64 split of at least two")
         NUM_SEGMENTS = _gfx1250_primary_decode_split(
             params, backend, split_decode, TILE_SIZE, NUM_SEGMENTS
         )
@@ -1148,11 +1177,19 @@ def _gfx1250_primary_decode_split(
         _UA_PRIMARY_DECODE_SPLIT
         and DEVICE_ARCH == "gfx1250"
         and backend == "gluon"
-        and producer is _unified_attention_decode_2h
+        and (
+            (
+                producer is _unified_attention_decode_2h
+                and decode_2h_supported(params, tile_size, num_segments)
+            )
+            or (
+                producer is _unified_attention_decode_2h_register_kv
+                and decode_2h_register_kv_supported(params, tile_size, num_segments)
+            )
+        )
         and params.num_query_heads == 32
         and params.num_kv_heads == 4
         and params.q_dtype == e4m3_dtype
-        and decode_2h_supported(params, tile_size, num_segments)
     ):
         return num_segments
     config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
@@ -1160,6 +1197,118 @@ def _gfx1250_primary_decode_split(
     if row is not None and params.num_seqs == row["NUM_SEQS"]:
         return int(row["NUM_SEGMENTS"])
     return num_segments
+
+
+def decode_2h_register_kv_supported(
+    params: _UAParams, tile_size: int, num_segments: int
+) -> bool:
+    """Check the FP8 page64 TP2 decode inputs for the direct register producer."""
+    q, k, v, out = params.q, params.k, params.v, params.out
+    scales = (params.q_descale, params.k_descale, params.v_descale, params.output_scale)
+    return (
+        DEVICE_ARCH == "gfx1250"
+        and kernel_unified_attention_decode_2h_register_kv is not None
+        and params.all_decode
+        and params.num_seqs in (48, 168)
+        and 0 < params.num_tokens <= params.num_seqs
+        and 1 < num_segments <= _GLUON_REDUCE_MAX_SEGMENTS
+        and 0 <= params.max_seqlen_k <= 1048576
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.num_queries_per_kv == 8
+        and params.head_size == params.head_size_v == 64
+        and params.block_size == tile_size == 64
+        and params.shuffled_kv_cache
+        and params.sliding_window <= 0
+        and not params.softcap
+        and not params.use_alibi_slopes
+        and not params.use_qq_bias
+        and params.q_scales is None
+        and params.q_dtype
+        == params.kv_cache_dtype
+        == params.v_cache_dtype
+        == e4m3_dtype
+        and q.shape == (params.num_tokens, 32, 64)
+        and q.stride(-1) == 1
+        and q.stride(1) == 64
+        and q.stride(0) >= 2048
+        and k.shape == v.shape == (params.num_blocks, 4, 4, 64, 16)
+        and k.is_contiguous()
+        and v.is_contiguous()
+        and out.shape == q.shape
+        and out.is_contiguous()
+        and out.dtype in (torch.bfloat16, e4m3_dtype)
+        and q.device.type == "cuda"
+        and all(
+            t.device == q.device
+            for t in (k, v, out, params.seqused_k, params.block_table)
+        )
+        and params.seqused_k.dtype in (torch.int32, torch.int64)
+        and params.seqused_k.dim() == 1
+        and params.seqused_k.is_contiguous()
+        and params.block_table.dtype == torch.int32
+        and params.block_table.dim() == 2
+        and params.block_table.shape[0] == params.num_seqs
+        and params.block_table.stride(1) == 1
+        and all(
+            s is None
+            or (
+                isinstance(s, torch.Tensor)
+                and s.dtype == torch.float32
+                and s.numel() == 1
+                and s.device == q.device
+            )
+            for s in scales
+        )
+        and (
+            params.sinks is None
+            or (
+                params.sinks.shape == (32,)
+                and params.sinks.dtype == torch.float32
+                and params.sinks.device == q.device
+                and params.sinks.is_contiguous()
+            )
+        )
+    )
+
+
+def _unified_attention_decode_2h_register_kv(
+    params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
+):
+    """Read the 5D cache into WMMA operands and write stock FP32 split partials."""
+    config = get_unified_attention_config(
+        "attn_decode_2h_register_kv", params, backend="gluon"
+    )
+    kernel_unified_attention_decode_2h_register_kv[
+        (2, min(params.num_seqs, params.num_tokens), NUM_SEGMENTS)
+    ](
+        segm_output_ptr=segm_output,
+        segm_max_ptr=segm_max,
+        segm_expsum_ptr=segm_expsum,
+        query_ptr=params.q,
+        key_cache_ptr=params.k,
+        value_cache_ptr=params.v,
+        sink_ptr=params.sinks,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        scale=params.softmax_scale,
+        q_descale_ptr=params.q_descale,
+        k_descale_ptr=params.k_descale,
+        v_descale_ptr=params.v_descale,
+        num_query_heads=params.num_query_heads,
+        block_table_stride=params.block_table.stride(0),
+        query_stride_0=params.q.stride(0),
+        query_stride_1=params.q.stride(1),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_v_cache_0=params.v.stride(0),
+        stride_v_cache_1=params.v.stride(1),
+        NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
+        USE_SINKS=params.sinks is not None,
+        IS_Q_FP8=True,
+        SHUFFLED=True,
+        **config,
+    )
 
 
 def _unified_attention_decode_2h(

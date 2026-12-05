@@ -58,7 +58,14 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_3d", "reduce", "kv_split", "attn_decode_2h")
+_OPS = (
+    "attn_2d",
+    "attn_3d",
+    "reduce",
+    "kv_split",
+    "attn_decode_2h",
+    "attn_decode_2h_register_kv",
+)
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -452,7 +459,8 @@ def get_unified_attention_config(
     """Load the config for one op.
 
     Args:
-        op: attn_2d | attn_3d | reduce | kv_split | attn_decode_2h.
+        op: attn_2d, attn_3d, reduce, kv_split, attn_decode_2h, or
+            attn_decode_2h_register_kv.
         params: the _UAParams for this call; every axis is read from it.
         backend: "triton" or "gluon". The two take disjoint config
             params, so a config from the wrong backend is not usable.

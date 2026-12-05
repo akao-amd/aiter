@@ -25,6 +25,9 @@
       "SHUF",
       "DT",
       "BS"
+    ],
+    "attn_decode_2h_register_kv": [
+      "DT"
     ]
   },
   "attn_2d": {
@@ -892,6 +895,15 @@
       "SEGMENTS_PER_CU": 2,
       "TILE_SIZE_MIN": 1,
       "TILE_SIZE_MAX": 4096
+    }
+  },
+  "attn_decode_2h_register_kv": {
+    "any": {
+      "num_warps": 1,
+      "num_stages": 1,
+      "waves_per_eu": 2,
+      "K_WIDTH": 16,
+      "EARLY_V": false
     }
   }
 }
