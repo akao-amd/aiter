@@ -40,6 +40,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "SPARSE_ROW_WMMA",
         "SPARSE_ROW_EPILOGUE",
         "PACKED_EPILOGUE_STORE",
+        "ZERO_PAD_N",
     ],
 )
 
@@ -1035,6 +1036,7 @@ def _moe_gemm_a8w4_decode(
     SPARSE_ROW_WMMA: gl.constexpr = False,
     SPARSE_ROW_EPILOGUE: gl.constexpr = False,
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
+    ZERO_PAD_N: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1096,6 +1098,26 @@ def _moe_gemm_a8w4_decode(
         block_id = block_id // ROW_TILE_FACTOR
     M = gl.load(ExptHist + expt_id)
     start_m = gl.load(ExptOffs + expt_id)
+    if ZERO_PAD_N:
+        gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
+        gl.static_assert(BLOCK_N == 128 and num_warps == 4)
+        gl.static_assert(APPLY_SWIGLU and not EP_SCATTER and not HAS_MX_OUT)
+        gl.static_assert(Gammas is None and Quant_static_scale is not None)
+        gl.static_assert(Y.dtype.element_ty == gl.float8e4nv)
+        if pid_n == grid_n - 1:
+            # The caller explicitly declares this whole final tile zero-padded.
+            ZERO_LAYOUT: gl.constexpr = gl.BlockedLayout([1, 4], [8, 4], [4, 1], [1, 0])
+            rm = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, ZERO_LAYOUT))
+            rn = gl.arange(0, OUT_BLOCK_N // 4, layout=gl.SliceLayout(0, ZERO_LAYOUT))
+            zeros = gl.full((BLOCK_M, OUT_BLOCK_N // 4), 0, gl.uint32, ZERO_LAYOUT)
+            row = start_m.to(index_type) + block_id.to(index_type) * BLOCK_M
+            col = pid_n.to(index_type) * OUT_BLOCK_N
+            base = Y + row * stride_y_m + col * stride_y_n
+            base = base.to(gl.pointer_type(gl.uint32))
+            offsets = rm[:, None] * (stride_y_m // 4) + rn[None, :]
+            mask = (block_id * BLOCK_M + rm < M)[:, None]
+            gl.amd.gfx1250.buffer_store(zeros, base, offsets, mask=mask)
+            return
     # expt_id, block_id = expt_id.to(index_type), block_id.to(index_type)
     # start_m = start_m.to(index_type)
     # pid_n = pid_n.to(index_type)

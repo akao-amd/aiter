@@ -397,11 +397,19 @@ def moe_gemm_a8w4(
     # whoever owns the staging window sums them once every rank has delivered.
     # Mutually exclusive with y_out, which names a reduced output.
     ep_scatter: EpCombineScatter | None = None,
+    # Caller declaration: weights and bias at N >= zero_padded_N are zero.
+    # Requires finite activations/scales and positive static quant scales.
+    # This keeps the physical output width; it does not act as unpadded_N.
+    zero_padded_N: int | None = None,
 ):
     """
     Y[:, :] = 0.
     for e in num_experts:
         Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
+
+    ``zero_padded_N`` declares zero trailing weights and bias. The narrow
+    gfx1250 FC1 shortcut requires finite inputs/scales and positive static
+    quant scales. It retains the physical output width.
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
@@ -754,6 +762,19 @@ def moe_gemm_a8w4(
                 and stride_y_n == 1
                 and stride_y_m % 4 == 0
                 and N % 8 == 0
+            ),
+            ZERO_PAD_N=(
+                zero_padded_N == 2880
+                and N == 3072
+                and K == 2944
+                and row_tile_factor == 2
+                and config["block_n"] == 128
+                and config["num_warps"] == 4
+                and gammas is None
+                and scatter_indx is None
+                and y_ptr.dtype == torch.float8_e4m3fn
+                and stride_y_n == 1
+                and stride_y_m == 1536
             ),
         )
     elif use_gluon:
