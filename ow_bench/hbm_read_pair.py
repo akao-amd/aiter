@@ -259,6 +259,166 @@ def pair_geometry(rows):
     )
 
 
+def run_workers(
+    worker_function,
+    ids,
+    groups,
+    identities,
+    group_key,
+    directory,
+    sampler,
+    result,
+    save,
+    *,
+    worker_args=(),
+    idle_seconds=8,
+):
+    """Coordinate two private workers and count one socket power stream."""
+    assert len(ids) == 2 and len(set(ids)) == 2
+    assert groups and set(groups) == {p[group_key] for p in identities}
+    assert len({json.dumps(p, sort_keys=True) for p in identities}) == len(identities)
+    assert math.isfinite(idle_seconds) and idle_seconds >= 0
+    ctx = mp.get_context("spawn")
+    connections = []
+    processes = []
+    for rank, physical in enumerate(ids):
+        parent, child = ctx.Pipe()
+        process = ctx.Process(
+            target=worker_function,
+            args=(rank, physical, child, directory, *worker_args),
+        )
+        process.start()
+        child.close()
+        connections.append(parent)
+        processes.append(process)
+    try:
+        with sampler:
+            for group in groups:
+                for rank, (conn, process) in enumerate(zip(connections, processes)):
+                    assert receive(conn, process) == dict(
+                        kind="ready", rank=rank, **{group_key: group}
+                    )
+                start = time.time()
+                time.sleep(idle_seconds)
+                result["idle"].append(
+                    dict(
+                        **{group_key: group},
+                        after=False,
+                        start_epoch_s=start,
+                        end_epoch_s=time.time(),
+                    )
+                )
+                save()
+                for identity in [p for p in identities if p[group_key] == group]:
+                    for conn in connections:
+                        conn.send(dict(kind="prepare", identity=identity))
+                    probes = [
+                        receive(conn, process, 60)
+                        for conn, process in zip(connections, processes)
+                    ]
+                    assert all(
+                        r["kind"] == "probe"
+                        and r["identity"] == identity
+                        and r["rank"] == i
+                        for i, r in enumerate(probes)
+                    )
+                    assert all(
+                        math.isfinite(r["median_us"]) and r["median_us"] > 0
+                        for r in probes
+                    )
+                    inner = max(
+                        1,
+                        math.ceil(2e6 / (max(r["median_us"] for r in probes) * CALLS)),
+                    )
+                    target = time.time() + 0.1
+                    for conn in connections:
+                        conn.send(
+                            dict(
+                                kind="measure",
+                                identity=identity,
+                                inner=inner,
+                                start_epoch_s=target,
+                            )
+                        )
+                    rows = [
+                        receive(conn, process, 60)
+                        for conn, process in zip(connections, processes)
+                    ]
+                    assert all(
+                        r["kind"] == "timing"
+                        and r["rank"] == i
+                        and r["identity"] == identity
+                        for i, r in enumerate(rows)
+                    )
+                    geometry = pair_geometry(rows)
+                    for conn in connections:
+                        conn.send(dict(kind="check", identity=identity))
+                    checks = [
+                        receive(conn, process, 60)
+                        for conn, process in zip(connections, processes)
+                    ]
+                    assert all(
+                        r["kind"] == "checked"
+                        and r["rank"] == i
+                        and r["identity"] == identity
+                        and r["output_gate"]["status"] == "pass"
+                        and r["output_gate"]["exact"] is True
+                        for i, r in enumerate(checks)
+                    )
+                    result["blocks"].append(
+                        dict(**identity, workers=rows, checks=checks, pair=geometry)
+                    )
+                    save()
+                    print(json.dumps(dict(**identity, **geometry)), flush=True)
+                start = time.time()
+                time.sleep(idle_seconds)
+                result["idle"].append(
+                    dict(
+                        **{group_key: group},
+                        after=True,
+                        start_epoch_s=start,
+                        end_epoch_s=time.time(),
+                    )
+                )
+                save()
+                for conn in connections:
+                    conn.send(dict(kind="release", **{group_key: group}))
+            for rank, (conn, process) in enumerate(zip(connections, processes)):
+                assert receive(conn, process) == dict(kind="complete", rank=rank)
+                process.join(timeout=10)
+                assert process.exitcode == 0
+            result["workers"] = [
+                json.loads((directory / f"worker{rank}.json").read_text())
+                for rank in range(2)
+            ]
+        assert len(result["blocks"]) == len(identities)
+        assert len(result["idle"]) == 2 * len(groups)
+        result["completed"] = True
+        save()
+        print(
+            json.dumps(
+                dict(
+                    completed=True,
+                    diagnostic_only=True,
+                    nomination_allowed=False,
+                    active_partitions=2,
+                )
+            ),
+            flush=True,
+        )
+    except BaseException as error:
+        result["error"] = dict(type=type(error).__name__, message=str(error))
+        save()
+        raise
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+        for conn in connections:
+            conn.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cpu-check", action="store_true")
@@ -342,132 +502,9 @@ def main():
         sampler = PowerSampler(args.power_jsonl)
     finally:
         os.environ["HIP_VISIBLE_DEVICES"] = original
-    ctx = mp.get_context("spawn")
-    connections = []
-    processes = []
-    for rank, physical in enumerate(ids):
-        parent, child = ctx.Pipe()
-        process = ctx.Process(target=worker, args=(rank, physical, child, directory))
-        process.start()
-        child.close()
-        connections.append(parent)
-        processes.append(process)
-    try:
-        with sampler:
-            for size in SIZES:
-                for rank, (conn, process) in enumerate(zip(connections, processes)):
-                    assert receive(conn, process) == dict(
-                        kind="ready", rank=rank, nbytes=size
-                    )
-                start = time.time()
-                time.sleep(8)
-                result["idle"].append(
-                    dict(
-                        nbytes=size,
-                        after=False,
-                        start_epoch_s=start,
-                        end_epoch_s=time.time(),
-                    )
-                )
-                save()
-                for identity in [p for p in phase_schedule() if p["nbytes"] == size]:
-                    for conn in connections:
-                        conn.send(dict(kind="prepare", identity=identity))
-                    probes = [
-                        receive(conn, process, 60)
-                        for conn, process in zip(connections, processes)
-                    ]
-                    assert all(
-                        r["kind"] == "probe"
-                        and r["identity"] == identity
-                        and r["rank"] == i
-                        for i, r in enumerate(probes)
-                    )
-                    assert all(
-                        math.isfinite(r["median_us"]) and r["median_us"] > 0
-                        for r in probes
-                    )
-                    inner = max(
-                        1,
-                        math.ceil(2e6 / (max(r["median_us"] for r in probes) * CALLS)),
-                    )
-                    target = time.time() + 0.1
-                    for conn in connections:
-                        conn.send(
-                            dict(
-                                kind="measure",
-                                identity=identity,
-                                inner=inner,
-                                start_epoch_s=target,
-                            )
-                        )
-                    rows = [
-                        receive(conn, process, 60)
-                        for conn, process in zip(connections, processes)
-                    ]
-                    assert all(r["kind"] == "timing" for r in rows)
-                    geometry = pair_geometry(rows)
-                    for conn in connections:
-                        conn.send(dict(kind="check", identity=identity))
-                    checks = [
-                        receive(conn, process, 60)
-                        for conn, process in zip(connections, processes)
-                    ]
-                    assert all(
-                        r["kind"] == "checked" and r["identity"] == identity
-                        for r in checks
-                    )
-                    result["blocks"].append(
-                        dict(**identity, workers=rows, checks=checks, pair=geometry)
-                    )
-                    save()
-                    print(json.dumps(dict(**identity, **geometry)), flush=True)
-                start = time.time()
-                time.sleep(8)
-                result["idle"].append(
-                    dict(
-                        nbytes=size,
-                        after=True,
-                        start_epoch_s=start,
-                        end_epoch_s=time.time(),
-                    )
-                )
-                save()
-                for conn in connections:
-                    conn.send(dict(kind="release", nbytes=size))
-            for rank, (conn, process) in enumerate(zip(connections, processes)):
-                assert receive(conn, process) == dict(kind="complete", rank=rank)
-                process.join(timeout=10)
-                assert process.exitcode == 0
-            result["workers"] = [
-                json.loads((directory / f"worker{rank}.json").read_text())
-                for rank in range(2)
-            ]
-        assert len(result["blocks"]) == 24 and len(result["idle"]) == 4
-        result["completed"] = True
-        save()
-        print(
-            json.dumps(
-                dict(
-                    completed=True,
-                    diagnostic_only=True,
-                    nomination_allowed=False,
-                    active_partitions=2,
-                )
-            ),
-            flush=True,
-        )
-    except BaseException as error:
-        result["error"] = dict(type=type(error).__name__, message=str(error))
-        save()
-        raise
-    finally:
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-            process.join(timeout=5)
-        for conn in connections:
-            conn.close()
+    run_workers(
+        worker, ids, SIZES, phase_schedule(), "nbytes", directory, sampler, result, save
+    )
 
 
 if __name__ == "__main__":
