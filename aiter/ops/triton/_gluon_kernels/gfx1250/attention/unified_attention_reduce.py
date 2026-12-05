@@ -8,10 +8,14 @@ reduction; heads are split across waves and the segment axis is held in-thread,
 so the merge is pure in-register with no cross-wave communication. Gated to
 all-decode, HEAD_SIZE_PADDED % 32 == 0, num_query_heads % NUM_WARPS == 0, and
 small NUM_SEGMENTS (else the wrapper falls back to Triton).
+
+BRIEF.md v1: HEAD_TILED merges one head tile per workgroup, reducing LDS use
+and allowing sixteen segments at the opt-in gpt-oss TP2 decode shape.
 """
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 # Older Triton wheels lack this optional LLVM scheduling hint.
 _HAS_SCHED_BARRIER = gl.constexpr(
@@ -19,7 +23,12 @@ _HAS_SCHED_BARRIER = gl.constexpr(
 )
 
 
-@gluon.jit
+_reduce_segments_gluon_repr = make_kernel_repr(
+    "reduce_segments_gluon", ["H", "S", "D", "NUM_WARPS", "HEAD_TILED"]
+)
+
+
+@gluon.jit(repr=_reduce_segments_gluon_repr)
 def reduce_segments_gluon(
     output_ptr,  # [num_tokens, num_query_heads, head_size]
     segm_output_ptr,  # [num_tokens, num_query_heads, NUM_SEGMENTS, HEAD_SIZE_PADDED]
@@ -40,8 +49,12 @@ def reduce_segments_gluon(
     IS_FP8_OUT: gl.constexpr,
     FP8_MIN: gl.constexpr,
     FP8_MAX: gl.constexpr,
+    HEAD_TILED: gl.constexpr = False,
 ):
     token = gl.program_id(0)
+    # BRIEF.md v1: head tiles keep sixteen-segment decode reductions within LDS.
+    head_start = gl.program_id(1) * H if HEAD_TILED else 0
+    total_heads = num_query_heads if HEAD_TILED else H
 
     # all-decode: each sequence has exactly one query token, so seq_idx == token
     seq_len = gl.load(seq_lens_ptr + token)
@@ -64,17 +77,25 @@ def reduce_segments_gluon(
     L_HD: gl.constexpr = gl.SliceLayout(1, BLK3)  # [H, D] (after S reduce)
 
     so_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        segm_output_ptr + token * (H * S * D_PAD),
+        segm_output_ptr + token * (total_heads * S * D_PAD) + head_start * (S * D_PAD),
         [H, S, D_PAD],
         [S * D_PAD, D_PAD, 1],
         [H, S, D_PAD],
         SH3,
     )
     sm_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        segm_max_ptr + token * (H * S), [H, S], [S, 1], [H, S], SH2
+        segm_max_ptr + token * (total_heads * S) + head_start * S,
+        [H, S],
+        [S, 1],
+        [H, S],
+        SH2,
     )
     se_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        segm_expsum_ptr + token * (H * S), [H, S], [S, 1], [H, S], SH2
+        segm_expsum_ptr + token * (total_heads * S) + head_start * S,
+        [H, S],
+        [S, 1],
+        [H, S],
+        SH2,
     )
 
     smemSO = gl.allocate_shared_memory(gl.float32, [H, S, D_PAD], SH3)
@@ -116,7 +137,7 @@ def reduce_segments_gluon(
     if IS_FP8_OUT:
         acc = gl.clamp(acc, FP8_MIN, FP8_MAX)
 
-    offs_h = gl.arange(0, H, layout=gl.SliceLayout(1, L_HD))
+    offs_h = head_start + gl.arange(0, H, layout=gl.SliceLayout(1, L_HD))
     offs_d = gl.arange(0, D_PAD, layout=gl.SliceLayout(0, L_HD))
     o_offs = (
         token * output_stride_0 + offs_h[:, None] * output_stride_1 + offs_d[None, :]
