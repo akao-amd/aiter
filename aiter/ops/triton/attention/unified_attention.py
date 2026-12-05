@@ -28,6 +28,13 @@ from aiter.ops.triton.utils.unified_attention_utils import (
 
 # gfx1250
 try:
+    from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_decode_2h import (
+        kernel_unified_attention_decode_2h_tdm,
+    )
+except ImportError:
+    kernel_unified_attention_decode_2h_tdm = None
+
+try:
     from aiter.ops.triton._gluon_kernels.gfx1250.attention.unified_attention_3d import (
         _unified_attention_gluon_kernel_3d as _unified_attention_kernel_3d_gfx1250,
     )
@@ -66,6 +73,7 @@ except:  # noqa: E722
 _GLUON_REDUCE_MAX_SEGMENTS = 8
 # BRIEF.md v1 + Amendment1: test lower split setup/merge work at the serving cap.
 _UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
+_UA_TDM_STAGED = os.environ.get("AITER_UA_TDM_STAGED", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -758,6 +766,14 @@ def unified_attention(
         NUM_SEGMENTS = _gfx1250_primary_decode_split(
             params, backend, split_decode, TILE_SIZE, NUM_SEGMENTS
         )
+        if (
+            _UA_TDM_STAGED
+            and backend == "gluon"
+            and not epilogue
+            and split_decode is _unified_attention_decode_2h
+            and decode_2h_tdm_supported(params, TILE_SIZE, NUM_SEGMENTS)
+        ):
+            split_decode = _unified_attention_decode_2h_tdm
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -1160,6 +1176,120 @@ def _gfx1250_primary_decode_split(
     if row is not None and params.num_seqs == row["NUM_SEQS"]:
         return int(row["NUM_SEGMENTS"])
     return num_segments
+
+
+def decode_2h_tdm_supported(
+    params: _UAParams, tile_size: int, num_segments: int
+) -> bool:
+    """Check bounded TP2 page64 metadata for whole-pool TDM descriptors.
+
+    Live lengths and page IDs retain the public wrapper's caller contracts.
+    """
+    q, k, v, out = params.q, params.k, params.v, params.out
+    scales = (params.q_descale, params.k_descale, params.v_descale, params.output_scale)
+    supported = (
+        DEVICE_ARCH == "gfx1250"
+        and kernel_unified_attention_decode_2h_tdm is not None
+        and decode_2h_supported(params, tile_size, num_segments)
+        and params.num_seqs in (48, 168)
+        and num_segments in (2, 8)
+        and 0 < params.max_seqlen_k <= 132160
+        and 0 < params.num_blocks < 2**25
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.q_dtype == e4m3_dtype
+        and q.shape == out.shape == (params.num_seqs, 32, 64)
+        and out.dtype in (torch.bfloat16, e4m3_dtype)
+        and q.stride(1) == out.stride(1) == 64
+        and q.stride(0) >= 2048
+        and out.stride(0) >= 2048
+        and out.stride(2) == 1
+        and k.shape == v.shape == (params.num_blocks, 64, 4, 64)
+        and all(
+            cache.stride(0) == 64 * cache.stride(1)
+            and 256 <= cache.stride(1) <= 512
+            and cache.stride(1) % 16 == 0
+            and cache.storage_offset() % 16 == 0
+            and cache.data_ptr() % 16 == 0
+            for cache in (k, v)
+        )
+        and params.seqused_k.shape == (params.num_seqs,)
+        and params.seqused_k.dtype in (torch.int32, torch.int64)
+        and params.seqused_k.stride(0) == 1
+        and params.block_table.dtype == torch.int32
+        and params.block_table.dim() == 2
+        and params.block_table.shape[0] >= params.num_seqs
+        and params.block_table.shape[1] >= triton.cdiv(params.max_seqlen_k, 64)
+        and params.block_table.stride(1) == 1
+        and params.block_table.stride(0) >= params.block_table.shape[1]
+        and all(
+            tensor.device == q.device
+            for tensor in (k, v, out, params.seqused_k, params.block_table)
+        )
+        and all(
+            scale is None
+            or (
+                scale.dtype == torch.float32
+                and scale.numel() == 1
+                and scale.device == q.device
+            )
+            for scale in scales
+        )
+        and (
+            params.sinks is None
+            or (
+                params.sinks.shape == (32,)
+                and params.sinks.dtype in (torch.float32, torch.bfloat16)
+                and params.sinks.is_contiguous()
+                and params.sinks.device == q.device
+            )
+        )
+    )
+    if not supported:
+        return False
+    config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    return isinstance(config.get("TDM_STAGING"), dict)
+
+
+def _unified_attention_decode_2h_tdm(
+    params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
+):
+    """Stage two adjacent KV heads in LDS and write stock FP32 split partials."""
+    config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    row = config["TDM_STAGING"]
+    kernel_unified_attention_decode_2h_tdm[
+        (params.num_kv_heads // 2, params.num_seqs, NUM_SEGMENTS)
+    ](
+        segm_output_ptr=segm_output,
+        segm_max_ptr=segm_max,
+        segm_expsum_ptr=segm_expsum,
+        query_ptr=params.q,
+        key_cache_ptr=params.k,
+        value_cache_ptr=params.v,
+        sink_ptr=params.sinks,
+        block_tables_ptr=params.block_table,
+        seq_lens_ptr=params.seqused_k,
+        scale=params.softmax_scale,
+        q_descale_ptr=params.q_descale,
+        k_descale_ptr=params.k_descale,
+        v_descale_ptr=params.v_descale,
+        num_blocks=params.num_blocks,
+        num_query_heads=params.num_query_heads,
+        block_table_stride=params.block_table.stride(0),
+        query_stride_0=params.q.stride(0),
+        query_stride_1=params.q.stride(1),
+        stride_k_cache_0=params.k.stride(0),
+        stride_k_cache_1=params.k.stride(1),
+        stride_v_cache_0=params.v.stride(0),
+        stride_v_cache_1=params.v.stride(1),
+        NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
+        USE_SINKS=params.sinks is not None,
+        IS_Q_FP8=True,
+        NUM_BUFFERS=row["NUM_BUFFERS"],
+        num_warps=row["num_warps"],
+        num_stages=row["num_stages"],
+        waves_per_eu=row["waves_per_eu"],
+    )
 
 
 def _unified_attention_decode_2h(

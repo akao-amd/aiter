@@ -208,6 +208,10 @@ runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
 row to gfx1250 Gluon FP8 queries with 32 query heads and 4 KV heads. The row
 matches metadata slots, including graph padding. It is off by default.
+`AITER_UA_TDM_STAGED=1` applies the optional `TDM_STAGING` row to bounded
+gfx1250 Gluon decode with FP8 Q32/KV4, page64 NHD and 48 or 168 backed slots.
+It stages KV pages in LDS and keeps the stock split partials and reduce.
+The declared context must be at most 132160. It is off by default.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 
