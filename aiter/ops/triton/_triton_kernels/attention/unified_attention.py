@@ -1307,6 +1307,7 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "num_stages",
         "IS_Q_FP8",
         "USE_SINKS",
+        "SEQ_LEN_I32",
     ],
 )
 
@@ -1337,6 +1338,7 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    SEQ_LEN_I32: tl.constexpr = False,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1356,6 +1358,9 @@ def kernel_unified_attention_decode_2h(
     qk_scale = scale * RCP_LN2
 
     seq_len = tl.load(seq_lens_ptr + seq_idx)
+    if SEQ_LEN_I32:
+        # BRIEF.md v1 + Amendment1: the wrapper bounds only sequence/tile indices.
+        seq_len = seq_len.to(tl.int32)
     tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
     segm_tile_start = segm_idx * tiles_per_segment
     if segm_tile_start * TILE >= seq_len:

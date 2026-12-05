@@ -1134,6 +1134,22 @@ def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) ->
     )
 
 
+def _gfx1250_decode_seq32(params: _UAParams, num_segments: int) -> bool:
+    """Bound sequence/tile arithmetic without narrowing KV page addresses."""
+    # BRIEF.md v1 + Amendment1: reduce integer work per KV byte within this bound.
+    return (
+        _UA_DECODE_SEQ32
+        and DEVICE_ARCH == "gfx1250"
+        and params.q_dtype == e4m3_dtype
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and decode_2h_supported(params, 64, num_segments)
+        and 0 <= params.max_seqlen_k
+        # ceil division and the last split's tile start both add split rounding.
+        and params.max_seqlen_k + num_segments * params.block_size <= (1 << 31) - 1
+    )
+
+
 def _unified_attention_decode_2h(
     params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
 ):
@@ -1167,6 +1183,7 @@ def _unified_attention_decode_2h(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
+        SEQ_LEN_I32=_gfx1250_decode_seq32(params, NUM_SEGMENTS),
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],
@@ -1183,6 +1200,7 @@ def _unified_attention_decode_2h(
 # AITER_UA_DECODE_2H=0 turns the two-KV-head producer off where a table enables it
 # (read at import, like AITER_UA2D_FUSED_EPILOGUE).
 _UA_DECODE_2H = os.environ.get("AITER_UA_DECODE_2H", "1") == "1"
+_UA_DECODE_SEQ32 = os.environ.get("AITER_UA_DECODE_SEQ32", "0") == "1"
 _TRITON_SPLIT_DECODE_PRODUCERS = (
     (
         "attn_decode_2h",
@@ -1481,9 +1499,9 @@ def _unified_attention_2d_gfx1250(params: _UAParams, output_gate=None):
     assert BLOCK_Q >= 1
     # Each warp owns 16-row WMMA tiles of the BLOCK_M rows (warp_bases split the rows), so a
     # BLOCK_M below 16 * num_warps would leave a warp without rows.
-    assert BLOCK_M >= 16 * num_warps, (
-        f"BLOCK_M={BLOCK_M} needs at least 16 rows per warp (num_warps={num_warps})"
-    )
+    assert (
+        BLOCK_M >= 16 * num_warps
+    ), f"BLOCK_M={BLOCK_M} needs at least 16 rows per warp (num_warps={num_warps})"
     # Loop variant 0 is double-buffered only (static_assert in the kernel); a config that asks
     # for 3 buffers and is demoted to variant 0 above falls back to 2.
     if loop_variant == 0:

@@ -205,6 +205,12 @@ On gfx1250, split-KV decode with GQA 8 and head size 64 over an fp8 KV cache
 runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `attn_decode_2h` section (its launch row).
 `AITER_UA_DECODE_2H=0` turns it off. See the same section for its input limits.
+The opt_weekend BRIEF.md v1 + Amendment1 experiment
+`AITER_UA_DECODE_SEQ32=1` narrows only sequence/tile arithmetic in the
+gfx1250 two-head producer for FP8 Q, 32 query heads and 4 KV heads.
+It requires `max_seqlen_k + NUM_SEGMENTS * page_size <= 2**31 - 1`.
+KV page IDs and addresses stay int64. The flag is off by default and read
+at import. The caller must keep lengths within the declared maximum.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 
