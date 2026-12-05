@@ -66,9 +66,13 @@ def wrapper(monkeypatch):
                 assert type(bound["FC1_STATIC_GRID"]) is bool
                 assert bound["FC1_STATIC_GRID"] == enabled
                 if fc1:
-                    assert bound["ZERO_PAD_N"] == bool(state["declared"])
+                    small_batch = bound["num_tokens"] == 32
+                    assert bound["ZERO_PAD_N"] == bool(
+                        state["declared"] and not small_batch
+                    )
                     assert bound["WEIGHT_K_LIMIT"] == 0
                     assert (bound["N"], bound["K"]) == (3072, 2944)
+                    assert bound["ROW_TILE_FACTOR"] == (1 if small_batch else 2)
                     assert tuple(
                         bound[k]
                         for k in (
@@ -78,7 +82,7 @@ def wrapper(monkeypatch):
                             "NUM_BUFFERS",
                             "num_warps",
                         )
-                    ) == (32, 128, 128, 3, 4)
+                    ) == ((16, 256, 256, 2, 4) if small_batch else (32, 128, 128, 3, 4))
                     state["fc1"] += 1
                     state["candidate"] += int(enabled)
                 else:
