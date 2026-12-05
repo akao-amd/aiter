@@ -158,6 +158,20 @@ def test_cpu_mode_zero_body_is_b12():
         )
 
 
+def test_cpu_replay_guard_allows_only_declared_query_mutation():
+    fixture = cpu_fixture()
+    query = fixture["call"]["q"].view(torch.uint8)
+    query.bitwise_xor_(0x80)
+    with pytest.raises(AssertionError):
+        screen.sync_content(fixture)
+    screen.sync_content(fixture, q_changed=True)
+    query.bitwise_xor_(0x80)
+    screen.sync_content(fixture)
+    fixture["q_pool"][0] = 0
+    with pytest.raises(AssertionError):
+        screen.sync_content(fixture, q_changed=True)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Controller GPU only")
 @pytest.mark.parametrize("selected", screen.VARIANTS[1:])
 @pytest.mark.parametrize("fmt", ("bf16", "fp8-shift4"))

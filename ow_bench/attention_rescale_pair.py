@@ -37,12 +37,12 @@ make_fixture = fixture_math.make_fixture
 prelaunch = fixture_math.prelaunch
 
 
-def sync_content(fixture):
+def sync_content(fixture, q_changed=False):
     """Mutation runs outside capture, on the stream that owns the graph inputs."""
     if fixture["call"]["q"].is_cuda:
         assert not torch.cuda.is_current_stream_capturing()
         torch.cuda.synchronize()
-    prelaunch(fixture)
+    prelaunch(fixture, q_changed)
 
 
 def select_fixture(fixtures, kw):
@@ -353,7 +353,7 @@ def validate_fixture(ua, fixture, selected):
             target.copy_(
                 (call[field].float() * 64).clamp(-448, 448).to(FP8).view(torch.uint8)
             )
-        sync_content(fixture)
+        sync_content(fixture, q_changed=field == "q")
         changed = {}
         try:
             for name, enabled in (("stock", "stock"), (selected, selected)):
