@@ -33,7 +33,8 @@ _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
 )
 
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(
-    "_moe_gemm_a8w4_decode", _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR"]
+    "_moe_gemm_a8w4_decode",
+    _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR", "STATIC_K_ITERS", "K_LOOP_UNROLL"],
 )
 
 # The persistent decode kernel has no EP_SCATTER epilogue (its writeback sits
@@ -966,9 +967,16 @@ def _moe_gemm_a8w4_decode(
     # Row extent of the combine window, so an out-of-range index is droppable.
     Y_ROWS=0,
     ROW_TILE_FACTOR: gl.constexpr = 1,
+    STATIC_K_ITERS: gl.constexpr = 0,
+    K_LOOP_UNROLL: gl.constexpr = 1,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if STATIC_K_ITERS:
+        gl.static_assert(STATIC_K_ITERS == 6 and BLOCK_K == 256 and NUM_BUFFERS == 2)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and num_warps == 4)
+        gl.static_assert(not APPLY_SWIGLU and not is_x_microscaled)
+    gl.static_assert(K_LOOP_UNROLL == 1 or (STATIC_K_ITERS == 6 and K_LOOP_UNROLL == 5))
     MX_PACK_DIVISOR: gl.constexpr = 32
 
     if is_x_microscaled and X_SCALE_TDM:
@@ -1330,7 +1338,10 @@ def _moe_gemm_a8w4_decode(
 
         write_idx += 1
 
-    num_k_iter = tl.cdiv(K, BLOCK_K)
+    if STATIC_K_ITERS:
+        num_k_iter: gl.constexpr = STATIC_K_ITERS
+    else:
+        num_k_iter = tl.cdiv(K, BLOCK_K)
     acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA_LAYOUT)
 
     if NUM_BUFFERS == 1:
@@ -1436,7 +1447,9 @@ def _moe_gemm_a8w4_decode(
                 cur_x, 0, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
 
-    for k in range(num_k_iter - (NUM_BUFFERS - 1)):
+    for k in tl.range(
+        0, num_k_iter - (NUM_BUFFERS - 1), loop_unroll_factor=K_LOOP_UNROLL
+    ):
         gl.amd.gfx1250.tdm.async_load(
             w_desc,
             [off_w_n, 0],

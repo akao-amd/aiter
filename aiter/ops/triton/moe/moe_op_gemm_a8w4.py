@@ -35,6 +35,9 @@ from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
+_GPT_OSS_FC2_K_LOOP = {"1": 1, "2": 2}.get(
+    os.environ.get("AITER_GPT_OSS_FC2_K_LOOP"), 0
+)
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -611,6 +614,33 @@ def moe_gemm_a8w4(
         num_blocks_n = grid_n
         grid_n = triton.cdiv(num_blocks_n, config["persistent_iters"])
     grid = grid_m * grid_n * config["split_k"]
+    fc2_static_k = (
+        _GPT_OSS_FC2_K_LOOP in (1, 2)
+        and use_gluon
+        and block_m == 16
+        and config["persistent_iters"] <= 1
+        and M == 672
+        and N == 2880
+        and K == 1536
+        and not apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["block_n"] == 256
+        and config["block_k"] == 256
+        and config["num_buffers"] == 2
+        and config["num_warps"] == 4
+        and config["num_ctas"] == 1
+        and config["split_k"] == 1
+        and row_tile_factor == 1
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and x.dtype == torch.float8_e4m3fn
+        and y_ptr.dtype == torch.bfloat16
+        and not x_has_mx
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+    )
     # launch kernel
     if use_gluon and config["persistent_iters"] > 1:
         _moe_gemm_a8w4_decode_persistent_gluon[(grid,)](
@@ -730,6 +760,8 @@ def moe_gemm_a8w4(
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
             ROW_TILE_FACTOR=row_tile_factor,
+            STATIC_K_ITERS=6 if fc2_static_k else 0,
+            K_LOOP_UNROLL=5 if fc2_static_k and _GPT_OSS_FC2_K_LOOP == 2 else 1,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
