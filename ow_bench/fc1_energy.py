@@ -228,6 +228,7 @@ def main():
         effective["sparse_row_wmma"] = sparse
         epilogue = bool(candidate and candidate.get("sparse_row_epilogue"))
         effective["sparse_row_epilogue"] = epilogue
+        effective["packed_epilogue_store"] = epilogue
         audit = LaunchAudit(kernel, effective)
         with patch.object(mod, "get_kernel_config_gluon", lookup), patch.object(
             mod, "_moe_gemm_a8w4_decode_gluon", audit
