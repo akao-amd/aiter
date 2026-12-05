@@ -50,7 +50,8 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
 # flag in its name -- the wrapper routes ep_scatter away from it.
 _moe_gemm_a8w4_decode_persistent_repr = make_kernel_repr(
     "_moe_gemm_a8w4_decode_persistent",
-    [k for k in _MOE_GEMM_A8W4_REPR_KEYS if k != "EP_SCATTER"],
+    [k for k in _MOE_GEMM_A8W4_REPR_KEYS if k != "EP_SCATTER"]
+    + ["N_ITERS", "WEIGHT_K_LIMIT", "CACHE_ACTIVATIONS"],
 )
 
 
@@ -201,6 +202,8 @@ def _moe_gemm_a8w4_decode_persistent(
     stride_y_mx_m=0,
     stride_y_mx_n=0,
     HAS_MX_OUT: gl.constexpr = False,
+    WEIGHT_K_LIMIT: gl.constexpr = 0,
+    CACHE_ACTIVATIONS: gl.constexpr = False,
 ):
     """Decode kernel that processes N_ITERS consecutive N-tiles per workgroup.
 
@@ -209,10 +212,19 @@ def _moe_gemm_a8w4_decode_persistent(
     X activations hot in L2 across the two GEMM accumulations.
     """
 
+    if CACHE_ACTIVATIONS:
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and BLOCK_K == 256)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and (NUM_BUFFERS == 2))
+        gl.static_assert(not APPLY_SWIGLU and GatherIndx is None and (XMxScale is None))
+        gl.static_assert(N_ITERS == 2)
+    if WEIGHT_K_LIMIT:
+        gl.static_assert(PRESHUFFLED and (not CLAMP_BOUNDS))
     is_x_microscaled: gl.constexpr = XMxScale is not None
     MX_PACK_DIVISOR: gl.constexpr = 32
 
-    if is_x_microscaled and X_SCALE_TDM:
+    if CACHE_ACTIVATIONS:
+        NUM_TDM_OPS: gl.constexpr = 2
+    elif is_x_microscaled and X_SCALE_TDM:
         NUM_TDM_OPS: gl.constexpr = 4
     else:
         NUM_TDM_OPS: gl.constexpr = 3
@@ -428,7 +440,8 @@ def _moe_gemm_a8w4_decode_persistent(
             base=W,
             shape=(
                 N // W_PRESHUFFLE_FACTOR - pid_n * PACKED_BLOCK_N_W_PERSISTENT,
-                (K // W_K_DIVISOR) * W_PRESHUFFLE_FACTOR,
+                ((WEIGHT_K_LIMIT if WEIGHT_K_LIMIT else K) // W_K_DIVISOR)
+                * W_PRESHUFFLE_FACTOR,
             ),
             strides=(stride_w_n, stride_w_k),
             block_shape=(PACKED_BLOCK_N_W, PACKED_BLOCK_K_W),
@@ -437,7 +450,10 @@ def _moe_gemm_a8w4_decode_persistent(
     else:
         w_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             base=W,
-            shape=(N - pid_n * PACKED_BLOCK_N_W_PERSISTENT, K // W_K_DIVISOR),
+            shape=(
+                N - pid_n * PACKED_BLOCK_N_W_PERSISTENT,
+                (WEIGHT_K_LIMIT if WEIGHT_K_LIMIT else K) // W_K_DIVISOR,
+            ),
             strides=(stride_w_n, stride_w_k),
             block_shape=(PACKED_BLOCK_N_W, PACKED_BLOCK_K_W),
             layout=SHARED_LAYOUT_W,
@@ -517,7 +533,10 @@ def _moe_gemm_a8w4_decode_persistent(
 
     # -- Allocate shared memory buffers --
     x_buffer = gl.allocate_shared_memory(
-        x_desc.dtype, shape=[NUM_BUFFERS] + x_desc.block_shape, layout=x_desc.layout
+        x_desc.dtype,
+        shape=[tl.cdiv(WEIGHT_K_LIMIT, BLOCK_K) if CACHE_ACTIVATIONS else NUM_BUFFERS]
+        + x_desc.block_shape,
+        layout=x_desc.layout,
     )
     w_buffer = gl.allocate_shared_memory(
         w_desc.dtype, shape=[NUM_BUFFERS] + w_desc.block_shape, layout=w_desc.layout
@@ -544,6 +563,12 @@ def _moe_gemm_a8w4_decode_persistent(
     )
 
     # -- Inner loop: N_ITERS consecutive N-tiles --
+    if CACHE_ACTIVATIONS:
+        for cache_k in gl.static_range(tl.cdiv(WEIGHT_K_LIMIT, BLOCK_K)):
+            gl.amd.gfx1250.tdm.async_load(
+                x_desc, [off_x_m, cache_k * BLOCK_K], x_buffer.index(cache_k)
+            )
+        gl.amd.gfx1250.tdm.async_wait(0)
     for n_iter in gl.static_range(N_ITERS):
         block_id_n = pid_n * N_ITERS + n_iter
         if block_id_n >= num_blocks_n:
@@ -559,17 +584,19 @@ def _moe_gemm_a8w4_decode_persistent(
                 w_buffer.index(write_idx % NUM_BUFFERS),
             )
             if GatherIndx is None:
-                gl.amd.gfx1250.tdm.async_load(
-                    x_desc,
-                    [off_x_m, 0],
-                    x_buffer.index(write_idx % NUM_BUFFERS),
-                )
+                if not CACHE_ACTIVATIONS:
+                    gl.amd.gfx1250.tdm.async_load(
+                        x_desc,
+                        [off_x_m, 0],
+                        x_buffer.index(write_idx % NUM_BUFFERS),
+                    )
             else:
-                gl.amd.gfx1250.tdm.async_gather(
-                    x_desc,
-                    offs_x_m,
-                    x_buffer.index(write_idx % NUM_BUFFERS),
-                )
+                if not CACHE_ACTIVATIONS:
+                    gl.amd.gfx1250.tdm.async_gather(
+                        x_desc,
+                        offs_x_m,
+                        x_buffer.index(write_idx % NUM_BUFFERS),
+                    )
             gl.amd.gfx1250.tdm.async_load(
                 w_scales_desc,
                 [0, 0],
@@ -598,11 +625,14 @@ def _moe_gemm_a8w4_decode_persistent(
                     xs_ptrs += MX_SCALE_BLOCK_K
 
             w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
             )
-            x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
-            )
+            if not CACHE_ACTIVATIONS:
+                x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                    x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+                )
             w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
                 w_scales_desc,
                 add_offsets=[0, PACKED_MX_BLOCK],
@@ -627,17 +657,19 @@ def _moe_gemm_a8w4_decode_persistent(
                 w_buffer.index(write_idx % NUM_BUFFERS),
             )
             if GatherIndx is None:
-                gl.amd.gfx1250.tdm.async_load(
-                    x_desc,
-                    [off_x_m, 0],
-                    x_buffer.index(write_idx % NUM_BUFFERS),
-                )
+                if not CACHE_ACTIVATIONS:
+                    gl.amd.gfx1250.tdm.async_load(
+                        x_desc,
+                        [off_x_m, 0],
+                        x_buffer.index(write_idx % NUM_BUFFERS),
+                    )
             else:
-                gl.amd.gfx1250.tdm.async_gather(
-                    x_desc,
-                    offs_x_m,
-                    x_buffer.index(write_idx % NUM_BUFFERS),
-                )
+                if not CACHE_ACTIVATIONS:
+                    gl.amd.gfx1250.tdm.async_gather(
+                        x_desc,
+                        offs_x_m,
+                        x_buffer.index(write_idx % NUM_BUFFERS),
+                    )
             gl.amd.gfx1250.tdm.async_load(
                 w_scales_desc,
                 [0, 0],
@@ -666,11 +698,14 @@ def _moe_gemm_a8w4_decode_persistent(
                     xs_ptrs += MX_SCALE_BLOCK_K
 
             w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
             )
-            x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
-            )
+            if not CACHE_ACTIVATIONS:
+                x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                    x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+                )
             w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
                 w_scales_desc,
                 add_offsets=[0, PACKED_MX_BLOCK],
@@ -696,7 +731,9 @@ def _moe_gemm_a8w4_decode_persistent(
             gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * NUM_TDM_OPS)
             if is_x_microscaled and not X_SCALE_TDM:
                 async_copy.wait_group(NUM_BUFFERS - 1)
-            cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+            cur_x = x_buffer.index(
+                read_idx if CACHE_ACTIVATIONS else read_idx % NUM_BUFFERS
+            ).load(layout=DOT_LAYOUT_X)
             w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
             if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
                 w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
@@ -750,7 +787,9 @@ def _moe_gemm_a8w4_decode_persistent(
             if is_x_microscaled and not X_SCALE_TDM:
                 async_copy.wait_group(NUM_BUFFERS - 2 - k_ep)
 
-            cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+            cur_x = x_buffer.index(
+                read_idx if CACHE_ACTIVATIONS else read_idx % NUM_BUFFERS
+            ).load(layout=DOT_LAYOUT_X)
             w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
             if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
                 w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
@@ -846,7 +885,8 @@ def _moe_gemm_a8w4_decode_persistent(
                 add_offsets=[PACKED_BLOCK_N_W, -num_k_iter * PACKED_BLOCK_K_W],
                 set_bounds=[
                     N // W_PRESHUFFLE_FACTOR - (block_id_n + 1) * PACKED_BLOCK_N_W,
-                    (K // W_K_DIVISOR) * W_PRESHUFFLE_FACTOR,
+                    ((WEIGHT_K_LIMIT if WEIGHT_K_LIMIT else K) // W_K_DIVISOR)
+                    * W_PRESHUFFLE_FACTOR,
                 ],
             )
         else:
@@ -855,19 +895,21 @@ def _moe_gemm_a8w4_decode_persistent(
                 add_offsets=[PACKED_BLOCK_N_W, -num_k_iter * PACKED_BLOCK_K_W],
                 set_bounds=[
                     N - (block_id_n + 1) * PACKED_BLOCK_N_W,
-                    K // W_K_DIVISOR,
+                    (WEIGHT_K_LIMIT if WEIGHT_K_LIMIT else K) // W_K_DIVISOR,
                 ],
             )
         if GatherIndx is None:
-            x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                x_desc, add_offsets=[0, -num_k_iter * BLOCK_K], set_bounds=[M, K]
-            )
+            if not CACHE_ACTIVATIONS:
+                x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                    x_desc, add_offsets=[0, -num_k_iter * BLOCK_K], set_bounds=[M, K]
+                )
         else:
-            x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-                x_desc,
-                add_offsets=[0, -num_k_iter * BLOCK_K],
-                set_bounds=[num_tokens, K],
-            )
+            if not CACHE_ACTIVATIONS:
+                x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                    x_desc,
+                    add_offsets=[0, -num_k_iter * BLOCK_K],
+                    set_bounds=[num_tokens, K],
+                )
         w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             w_scales_desc,
             add_offsets=[SCALE_BLOCK_N, -num_k_iter * PACKED_MX_BLOCK],
