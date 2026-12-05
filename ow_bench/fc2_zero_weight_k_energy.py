@@ -35,6 +35,7 @@ def parse_args():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--power-output", type=Path)
     parser.add_argument("--describe", action="store_true")
+    parser.add_argument("--fc2-weight-stream", action="store_true")
     args = parser.parse_args()
     if min(args.pool, args.calls, args.rounds) < 1 or args.calls % args.pool:
         parser.error("Pool/calls/rounds must be positive; calls a multiple of pool")
@@ -46,6 +47,20 @@ def parse_args():
 
 
 def candidate_configs(args):
+    if args.fc2_weight_stream:
+        return [
+            dict(
+                block_m=16,
+                block_n=256,
+                block_k=256,
+                num_buffers=2,
+                num_warps=4,
+                row_tile_factor=1,
+                weight_k_limit=1440,
+                weight_stream=enabled,
+            )
+            for enabled in (False, True)
+        ]
     return [
         dict(
             block_m=16,
@@ -80,6 +95,9 @@ def work_proxy(hist, candidate):
 def main():
     args = parse_args()
     configs = candidate_configs(args)
+    candidate_set = (
+        "weight_stream_B12" if args.fc2_weight_stream else "zero_weight_K_B8"
+    )
     if not configs:
         raise ValueError("No selected candidate matches filters")
     if args.describe:
@@ -89,7 +107,7 @@ def main():
                     brief="v1 + Amendment 1",
                     batch=168,
                     candidates=configs,
-                    candidate_set="zero_weight_K_B8",
+                    candidate_set=candidate_set,
                     operation=args.operation,
                     phase_seconds=args.seconds,
                     exclusive="gpus: 1x",
@@ -128,6 +146,8 @@ def main():
     rd = next(iter(cases.values()))[2]
     baseline = stock_config(672, 2880, 1536, rd)
     baseline_effective = dict(baseline, row_tile_factor=1, weight_k_limit=0)
+    if args.fc2_weight_stream:
+        baseline_effective.update(weight_k_limit=1440, weight_stream=False)
     assert tuple(
         baseline_effective[key]
         for key in ("block_m", "block_n", "block_k", "num_buffers", "num_warps")
@@ -142,7 +162,7 @@ def main():
             stream.write(json.dumps(record) + "\n")
         print(json.dumps(record), flush=True)
 
-    def call(bank, case, full=False):
+    def call(bank, case, full=False, raw=False):
         result = up(partial(mod.moe_gemm_a8w4, zero_padded_N=2880), case, weights[bank])
         return (
             down(
@@ -150,9 +170,9 @@ def main():
                 result,
                 case,
                 weights[bank],
-                True,
+                not raw,
             )
-            if full
+            if full or raw
             else result
         )
 
@@ -160,12 +180,26 @@ def main():
     def configured(candidate=None):
         nonlocal padding_decl
         effective = dict(baseline_effective)
-        effective["weight_k_limit"] = candidate["weight_k_limit"] if candidate else 0
+        effective["weight_k_limit"] = (
+            candidate["weight_k_limit"]
+            if candidate
+            else baseline_effective["weight_k_limit"]
+        )
+        if args.fc2_weight_stream and candidate is not None:
+            effective.update(
+                block_k=candidate["block_k"],
+                num_buffers=candidate["num_buffers"],
+                weight_stream=candidate["weight_stream"],
+            )
         audit = LaunchAudit(kernel, effective)
         previous_decl = padding_decl
         padding_decl = effective["weight_k_limit"] or None
         try:
-            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
+            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit), patch.object(
+                mod,
+                "_GPT_OSS_FC2_WEIGHT_STREAM",
+                effective.get("weight_stream", False),
+            ):
                 yield effective, audit
         finally:
             padding_decl = previous_decl
@@ -174,6 +208,7 @@ def main():
         stock = {
             pattern: [
                 [call(bank, case, full) for full in (False, True)]
+                + ([call(bank, case, raw=True)] if args.fc2_weight_stream else [])
                 for bank in range(args.pool)
             ]
             for pattern, case in cases.items()
@@ -186,6 +221,10 @@ def main():
                         assert_exact(
                             call(bank, case, full), stock[pattern][bank][int(full)]
                         )
+                    if args.fc2_weight_stream:
+                        assert_exact(
+                            call(bank, case, raw=True), stock[pattern][bank][2]
+                        )
             save(
                 dict(
                     brief="v1 + Amendment 1",
@@ -197,6 +236,7 @@ def main():
                     patterns=args.patterns,
                     banks=args.pool,
                     intermediate_final_exact=True,
+                    raw_fc2_exact=bool(args.fc2_weight_stream),
                 )
             )
 
@@ -288,7 +328,12 @@ def main():
         for round_id in range(args.rounds):
             rng.shuffle(schedule)
             for pattern, candidate in schedule:
-                name = f"r{round_id}_{pattern}_wk{candidate['weight_k_limit']}"
+                variant = (
+                    f"wp{int(candidate['weight_stream'])}"
+                    if args.fc2_weight_stream
+                    else f"wk{candidate['weight_k_limit']}"
+                )
+                name = f"r{round_id}_{pattern}_{variant}"
                 case, expected = cases[pattern], stock[pattern]
                 before = measure(case, expected, None, name + "_A1")
                 result = measure(case, expected, candidate, name + "_B")
@@ -302,15 +347,13 @@ def main():
                         round=round_id,
                         pattern=pattern,
                         candidate=candidate,
-                        candidate_set="zero_weight_K",
+                        candidate_set=(
+                            candidate_set if args.fc2_weight_stream else "zero_weight_K"
+                        ),
                         work_proxy=work_proxy(histograms[pattern], candidate),
                         baseline_work_proxy=work_proxy(
                             histograms[pattern],
-                            dict(
-                                block_n=baseline_effective["block_n"],
-                                block_k=baseline_effective["block_k"],
-                                row_tile_factor=baseline_effective["row_tile_factor"],
-                            ),
+                            dict(baseline_effective),
                         ),
                         operation=args.operation,
                         baseline_config=baseline,
