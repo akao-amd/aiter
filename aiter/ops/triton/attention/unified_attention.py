@@ -1468,7 +1468,8 @@ def _gfx1250_swa_length_narrow(
         and params.seqused_k.dtype == torch.int64
         and params.seqused_k.stride(0) == 1
         and 0 < params.max_seqlen_k <= 1048576
-        and params.block_table.shape[0] == params.num_seqs
+        # Captured tiers share the page table allocated for the largest batch.
+        and params.block_table.shape[0] >= params.num_seqs
         and params.block_table.shape[1] * 64 >= params.max_seqlen_k
         and params.block_table.dtype == torch.int32
         and params.block_table.stride(1) == 1

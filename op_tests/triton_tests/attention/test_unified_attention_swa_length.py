@@ -254,6 +254,40 @@ def test_public_wrapper_keeps_grid_buffers_and_scale(
     assert launch["SLIDING_WINDOW"] == 127 and not launch["SHUFFLED_KV_CACHE"]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("slots,maximum", [(168, 131136), (48, 132160)])
+@pytest.mark.parametrize("fp8out", [False, True])
+def test_public_wrapper_uses_graph_tier_in_larger_page_table(
+    monkeypatch, enabled, slots, maximum, fp8out
+):
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
+    monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
+    monkeypatch.setattr(ua, "get_num_sms", lambda: 96)
+    monkeypatch.setattr(ua, "_UA_SWA_LENGTH_NARROW", enabled)
+    call = metadata_case(slots, maximum, fp8out)
+    call["block_table"] = torch.empty(
+        (192, maximum // 64), device="meta", dtype=torch.int32
+    )
+    records = []
+
+    class Capture:
+        def __getitem__(self, grid):
+            def launch(**kwargs):
+                records.append((tuple(grid), kwargs))
+
+            return launch
+
+    monkeypatch.setattr(ua, "_unified_attention_kernel_2d_gfx1250", Capture())
+    result = ua.unified_attention(**call)
+    assert result is call["out"] and len(records) == 1
+    grid, launch = records[0]
+    assert grid == (4, slots)
+    assert launch["NARROW_SEQ_LEN"] is enabled
+    assert launch["block_tables_ptr"] is call["block_table"]
+    assert launch["seq_lens_ptr"] is call["seqused_k"]
+    assert launch["query_ptr"] is call["q"] and launch["output_ptr"] is call["out"]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="controller GPU required")
 @pytest.mark.parametrize("slots", [48, 168])
 @pytest.mark.parametrize("fp8out", [False, True])

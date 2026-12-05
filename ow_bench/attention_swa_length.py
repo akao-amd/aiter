@@ -51,6 +51,7 @@ def make_fixture(
     sinks=True,
     strided=False,
     input_std=1.0,
+    table_rows=None,
 ):
     """Keep all graph rows and every clamped prefetch mapping physically backed."""
     device = torch.device("cuda", 0)
@@ -94,6 +95,10 @@ def make_fixture(
         bases[:, None]
         + torch.arange(pages, device=device, dtype=torch.int32)[None, :] % 4
     )
+    table_rows = slots if table_rows is None else table_rows
+    assert table_rows >= slots
+    if table_rows > slots:
+        table = torch.cat((table, table[:1].expand(table_rows - slots, -1)), dim=0)
     scale = torch.tensor([1.0], device=device, dtype=torch.float32)
     lengths = EDGE_LENGTHS[:] if edges else [maximum] * live
     assert len(lengths) == live
@@ -125,6 +130,7 @@ def make_fixture(
         bases=bases,
         live=live,
         input_std=input_std,
+        table_rows=table_rows,
         q_backing=q_backing,
         out_backing=out_backing,
     )
@@ -154,7 +160,11 @@ def prelaunch_guard(fixture):
         64,
     )
     assert 0 < call["max_seqlen_k"] <= 1048576
-    assert call["block_table"].shape == (slots, triton.cdiv(call["max_seqlen_k"], 64))
+    assert fixture["table_rows"] >= slots
+    assert call["block_table"].shape == (
+        fixture["table_rows"],
+        triton.cdiv(call["max_seqlen_k"], 64),
+    )
     lengths, table = call["seqused_k"], call["block_table"]
     assert bool(((lengths >= 0) & (lengths <= call["max_seqlen_k"])).all())
     assert bool((lengths[live:] == 0).all())
@@ -169,6 +179,10 @@ def prelaunch_guard(fixture):
         + torch.arange(table.shape[1], device=table.device, dtype=torch.int32)[None, :]
         % 4
     )
+    if fixture["table_rows"] > slots:
+        expected = torch.cat(
+            (expected, expected[:1].expand(fixture["table_rows"] - slots, -1)), dim=0
+        )
     torch.testing.assert_close(table, expected, atol=0, rtol=0)
 
 

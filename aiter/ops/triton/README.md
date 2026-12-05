@@ -212,7 +212,8 @@ matches metadata slots, including graph padding. It is off by default.
 gfx1250 page-64, window-127 SWA decode path. It requires FP8 Q/K/V, 32 query
 heads, 4 KV heads, head size 64, and 48 or 168 metadata slots. The caller must
 bound lengths by its declared maximum of at most 1M and back every query,
-output and prefetch page. The flag is off by default and read at import.
+output and prefetch page. The page table can have extra backed rows for
+larger graph tiers. The flag is off by default and read at import.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 
