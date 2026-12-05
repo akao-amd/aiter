@@ -3,6 +3,7 @@
 """Check per-expert sparse WMMA rows through the public decode wrapper."""
 
 import importlib
+from functools import partial
 
 import pytest
 import torch
@@ -38,31 +39,44 @@ def weights(request):
     return make_weights(request.param)
 
 
+@pytest.mark.parametrize("wmma,epilogue", [(True, False), (False, True), (True, True)])
 @pytest.mark.parametrize(
-    "batch,pattern,count",
+    "batch,pattern,count,bias_enabled,residual",
     [
-        (batch, pattern, None)
+        (batch, pattern, None, True, True)
         for batch in (8, 44, 168)
         for pattern in ("random", "uniform", "tied", "skewed", "concentrated")
     ]
     + [
-        (168, "boundary", count)
+        (168, "boundary", count, True, True)
         for count in (1, 15, 16, 17, 31, 32, 33, 48, 49, 64, 65, 168)
+    ]
+    + [
+        (168, "boundary", count, bias_enabled, residual)
+        for count in (15, 17)
+        for bias_enabled, residual in ((False, True), (True, False), (False, False))
     ],
 )
-def test_sparse_fc1_rows_exact(monkeypatch, weights, batch, pattern, count):
+def test_sparse_fc1_rows_exact(
+    monkeypatch, weights, batch, pattern, count, bias_enabled, residual, wmma, epilogue
+):
     if get_arch() != "gfx1250":
         pytest.skip("Sparse FC1 WMMA rows require gfx1250")
     disable_tdm_gather(monkeypatch)
     mod = importlib.import_module("aiter.ops.triton.moe.moe_op_gemm_a8w4")
     monkeypatch.setattr(mod, "_32K_MOE_UP_ROW_TILES", True)
     case = boundary_inputs(count) if count is not None else make_inputs(batch, pattern)
+    if not bias_enabled:
+        weights = [(w, scale, None, layout) for w, scale, _, layout in weights]
+    up_moe = partial(mod.moe_gemm_a8w4, swiglu_add_residual=residual)
     monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", False)
-    expected_up = up(mod.moe_gemm_a8w4, case, weights)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", False)
+    expected_up = up(up_moe, case, weights)
     expected_down = down(mod.moe_gemm_a8w4, expected_up, case, weights, False)
     expected_final = down(mod.moe_gemm_a8w4, expected_up, case, weights, True)
-    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", True)
-    actual_up = up(mod.moe_gemm_a8w4, case, weights)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", wmma)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", epilogue)
+    actual_up = up(up_moe, case, weights)
     actual_down = down(mod.moe_gemm_a8w4, actual_up, case, weights, False)
     actual_final = down(mod.moe_gemm_a8w4, actual_up, case, weights, True)
     for a, b in zip(
@@ -72,7 +86,7 @@ def test_sparse_fc1_rows_exact(monkeypatch, weights, batch, pattern, count):
         assert_exact(a, b)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        replay_up = up(mod.moe_gemm_a8w4, case, weights)
+        replay_up = up(up_moe, case, weights)
         replay_down = down(mod.moe_gemm_a8w4, replay_up, case, weights, False)
         replay_final = down(mod.moe_gemm_a8w4, replay_up, case, weights, True)
     for t in (replay_up, replay_down, replay_final):
@@ -89,7 +103,8 @@ def test_sparse_fc1_rows_exact(monkeypatch, weights, batch, pattern, count):
     changed = case[0].float().mul(0.5).to(case[0].dtype)
     case[0].copy_(changed)
     monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", False)
-    expected_up = up(mod.moe_gemm_a8w4, case, weights)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", False)
+    expected_up = up(up_moe, case, weights)
     expected_down = down(mod.moe_gemm_a8w4, expected_up, case, weights, False)
     expected_final = down(mod.moe_gemm_a8w4, expected_up, case, weights, True)
     graph.replay()

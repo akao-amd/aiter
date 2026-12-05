@@ -36,6 +36,9 @@ from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
 _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") == "1"
+_GPT_OSS_SPARSE_FC1_EPILOGUE = (
+    os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
+)
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -735,6 +738,12 @@ def moe_gemm_a8w4(
                 _GPT_OSS_SPARSE_FC1_WMMA
                 and row_tile_factor == 2
                 and config["num_warps"] == 4
+            ),
+            SPARSE_ROW_EPILOGUE=(
+                _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and row_tile_factor == 2
+                and config["num_warps"] == 4
+                and gammas is None
             ),
         )
     elif use_gluon:

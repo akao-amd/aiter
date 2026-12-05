@@ -22,7 +22,7 @@ def parse_args():
     parser.add_argument("--buffers", nargs="+", type=int, default=[2, 3])
     parser.add_argument(
         "--candidate-set",
-        choices=["paired", "row_work", "sparse_wmma"],
+        choices=["paired", "row_work", "sparse_wmma", "sparse_epilogue"],
         default="paired",
     )
     parser.add_argument("--pool", type=int, default=4)
@@ -84,6 +84,25 @@ def candidate_configs(args):
             for n, k, b, enabled in choices
             if n in args.block_n and k in args.block_k and b in args.buffers
         ]
+    if args.candidate_set == "sparse_epilogue":
+        result = [
+            dict(
+                block_n=128,
+                block_k=128,
+                num_buffers=3,
+                num_warps=4,
+                row_tile_factor=2,
+                sparse_row_wmma=wmma,
+                sparse_row_epilogue=epilogue,
+            )
+            for wmma, epilogue in (
+                (False, False),
+                (True, False),
+                (False, True),
+                (True, True),
+            )
+            if 128 in args.block_n and 128 in args.block_k and 3 in args.buffers
+        ]
     return result
 
 
@@ -119,6 +138,9 @@ def work_proxy(hist, candidate):
     matrix_rows = tiles * bm
     if candidate.get("sparse_row_wmma"):
         matrix_rows = sum((count + 15) // 16 * 16 for count in hist)
+    epilogue_rows = tiles * bm
+    if candidate.get("sparse_row_epilogue"):
+        epilogue_rows = sum((count + 15) // 16 * 16 for count in hist)
     return dict(
         active_experts=sum(count > 0 for count in hist),
         compute_row_tiles=tiles,
@@ -126,6 +148,7 @@ def work_proxy(hist, candidate):
         padded_matrix_rows=matrix_rows,
         padded_k=padded_k,
         matrix_flops_proxy=2 * matrix_rows * 3072 * padded_k,
+        epilogue_elements_proxy=epilogue_rows * 1536,
         weight_bytes_proxy=tiles * 3072 * padded_k // 2,
     )
 
@@ -203,11 +226,15 @@ def main():
         effective = effective_config(lookup(672, 3072, 2944, rd), paired)
         sparse = bool(candidate and candidate.get("sparse_row_wmma"))
         effective["sparse_row_wmma"] = sparse
+        epilogue = bool(candidate and candidate.get("sparse_row_epilogue"))
+        effective["sparse_row_epilogue"] = epilogue
         audit = LaunchAudit(kernel, effective)
         with patch.object(mod, "get_kernel_config_gluon", lookup), patch.object(
             mod, "_moe_gemm_a8w4_decode_gluon", audit
         ), patch.object(mod, "_32K_MOE_UP_ROW_TILES", paired), patch.object(
             mod, "_GPT_OSS_SPARSE_FC1_WMMA", sparse
+        ), patch.object(
+            mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", epilogue
         ):
             yield effective, audit
 
@@ -329,7 +356,7 @@ def main():
         for round_id in range(args.rounds):
             rng.shuffle(schedule)
             for pattern, candidate in schedule:
-                name = f"r{round_id}_{pattern}_n{candidate['block_n']}k{candidate['block_k']}b{candidate['num_buffers']}r{candidate['row_tile_factor']}s{int(candidate.get('sparse_row_wmma', False))}"
+                name = f"r{round_id}_{pattern}_n{candidate['block_n']}k{candidate['block_k']}b{candidate['num_buffers']}r{candidate['row_tile_factor']}s{int(candidate.get('sparse_row_wmma', False))}e{int(candidate.get('sparse_row_epilogue', False))}"
                 case, expected = cases[pattern], stock[pattern]
                 before = measure(case, expected, None, name + "_A1")
                 result = measure(case, expected, candidate, name + "_B")
