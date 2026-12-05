@@ -108,13 +108,16 @@ def validate_real(ua, *, slots, live, context, use_sinks, ref):
             kwargs["out"].fill_(float("nan"))
             graph.replay()
             sweep.check(kwargs["out"], graph_fp32)
-            graph_stock = torch.empty_like(stock)
-            with steer(ua, dict(name="stock", producer="default"), {}):
-                ua.unified_attention(**dict(kwargs, out=graph_stock))
-            replay_parity = sweep.check(kwargs["out"], graph_stock)
             del graph, buffers
-            kwargs["q"].view(torch.uint8).bitwise_xor_(0x80)
         assert_audit(observed, slots, enabled)
+        # End the candidate audit before a fresh stock launch uses its own split.
+        graph_stock = torch.empty_like(stock)
+        stock_observed = {}
+        with steer(ua, dict(name="stock", producer="default"), stock_observed):
+            ua.unified_attention(**dict(kwargs, out=graph_stock))
+        assert_audit(stock_observed, slots, False)
+        replay_parity = sweep.check(kwargs["out"], graph_stock)
+        kwargs["q"].view(torch.uint8).bitwise_xor_(0x80)
         records.append(
             dict(
                 status="pass",
@@ -126,6 +129,7 @@ def validate_real(ua, *, slots, live, context, use_sinks, ref):
                 eager_parity=parity,
                 replay_parity=replay_parity,
                 launch_configs=observed,
+                replay_stock_launch_configs=stock_observed,
             )
         )
     return records
