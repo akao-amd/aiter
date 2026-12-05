@@ -122,7 +122,7 @@ def main():
                             "NUM_BUFFERS",
                             "num_warps",
                         )
-                    ) == (16, 256, 256, 2, 4)
+                    ) == (16, 256, 256, 1 if self.persistent else 2, 4)
                     if self.persistent:
                         assert bound["CACHE_ACTIVATIONS"] and bound["N_ITERS"] == 2
                         assert bound["num_blocks_n"] == 12

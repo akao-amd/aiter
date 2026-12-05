@@ -373,6 +373,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     }
     if "activation_cache_iters" in cfg:
         ret["activation_cache_iters"] = cfg["activation_cache_iters"]
+    if "activation_cache_buffers" in cfg:
+        ret["activation_cache_buffers"] = cfg["activation_cache_buffers"]
     if "up_row_tiles" in cfg:
         ret["up_row_tiles"] = cfg["up_row_tiles"]
     if "weight_k_tiles" in cfg:
@@ -748,10 +750,14 @@ def moe_gemm_a8w4(
     cache_activations = (
         _GPT_OSS_FC2_ACTIVATION_CACHE
         and weight_k_limit == 1440
+        and M == 672
         and "activation_cache_iters" in config
+        and "activation_cache_buffers" in config
     )
     if cache_activations:
+        config = dict(config)
         config["persistent_iters"] = config["activation_cache_iters"]
+        config["num_buffers"] = config["activation_cache_buffers"]
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:

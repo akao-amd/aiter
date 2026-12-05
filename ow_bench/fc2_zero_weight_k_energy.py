@@ -53,7 +53,7 @@ def candidate_configs(args):
                 block_m=16,
                 block_n=256,
                 block_k=256,
-                num_buffers=2,
+                num_buffers=1 if enabled else 2,
                 num_warps=4,
                 row_tile_factor=1,
                 weight_k_limit=1440,
@@ -110,7 +110,7 @@ def main():
                     batch=168,
                     candidates=configs,
                     candidate_set=(
-                        "activation_cache_B11zk"
+                        "activation_cache_B12_nb1"
                         if args.fc2_activation_cache
                         else "zero_weight_K_B8"
                     ),
@@ -199,6 +199,7 @@ def main():
                 candidate["cache_activations"] if candidate else False
             )
             effective["persistent_iters"] = 2 if effective["cache_activations"] else 1
+            effective["num_buffers"] = 1 if effective["cache_activations"] else 2
             audit = LaunchAudit(effective)
         else:
             audit = LaunchAudit(kernel, effective)
@@ -360,7 +361,7 @@ def main():
                         pattern=pattern,
                         candidate=candidate,
                         candidate_set=(
-                            "activation_cache_B11zk"
+                            "activation_cache_B12_nb1"
                             if args.fc2_activation_cache
                             else "zero_weight_K"
                         ),

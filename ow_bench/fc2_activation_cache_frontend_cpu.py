@@ -49,6 +49,7 @@ def main():
         _ZERO_PAD_FC1=False,
         _ZERO_PAD_FC1_K=False,
         _ZERO_PAD_FC2_K=False,
+        _ZERO_PAD_GENERAL=True,
     )
     future = ast.ImportFrom(
         module="__future__", names=[ast.alias(name="annotations")], level=0
@@ -56,7 +57,17 @@ def main():
     exec(
         compile(
             ast.fix_missing_locations(
-                ast.Module(body=[future, deepcopy(function)], type_ignores=[])
+                ast.Module(
+                    body=[future]
+                    + [
+                        deepcopy(node)
+                        for node in ast.parse(source).body
+                        if isinstance(node, ast.FunctionDef)
+                        and node.name == "_zero_pad_shape_ok"
+                    ]
+                    + [deepcopy(function)],
+                    type_ignores=[],
+                )
             ),
             str(root / FRONTEND),
             "exec",

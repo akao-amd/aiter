@@ -1064,6 +1064,7 @@
         "num_buffers": 2,
         "num_warps": 4,
         "persistent_iters": 1,
-        "activation_cache_iters": 2
+        "activation_cache_iters": 2,
+        "activation_cache_buffers": 1
     }
 }

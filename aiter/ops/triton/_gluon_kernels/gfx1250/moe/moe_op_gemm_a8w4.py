@@ -214,7 +214,7 @@ def _moe_gemm_a8w4_decode_persistent(
 
     if CACHE_ACTIVATIONS:
         gl.static_assert(WEIGHT_K_LIMIT == 1440 and BLOCK_K == 256)
-        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and (NUM_BUFFERS == 2))
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and (NUM_BUFFERS == 1))
         gl.static_assert(not APPLY_SWIGLU and GatherIndx is None and (XMxScale is None))
         gl.static_assert(N_ITERS == 2)
     if WEIGHT_K_LIMIT:

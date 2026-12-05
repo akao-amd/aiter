@@ -20,6 +20,7 @@ CONFIG = "aiter/ops/triton/configs/gfx1250/gluon/moe/a8w4/DEFAULT.json"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--general", action="store_true")
     args = parser.parse_args()
     tree = ast.parse((ROOT / KERNEL).read_text())
     records = []
@@ -92,6 +93,11 @@ def main():
         _GPT_OSS_SPARSE_FC1_WMMA=True,
         _GPT_OSS_SPARSE_FC1_EPILOGUE=True,
         _GPT_OSS_FC2_ACTIVATION_CACHE=False,
+        _MOE_GENERAL_FC1=args.general,
+        _MOE_GENERAL_FC2=args.general,
+        _MOE_GENERAL_FC1_SHAPES={(3072, 2944): 2880, (5888, 2944): 5760},
+        _MOE_GENERAL_FC2_SHAPES={(2880, 1536): 1440, (2880, 2944): 2880},
+        _MOE_GENERAL_MAX_M=672,
         _moe_gemm_a8w4_decode_gluon=Launch("_moe_gemm_a8w4_decode"),
         _moe_gemm_a8w4_decode_persistent_gluon=Launch(
             "_moe_gemm_a8w4_decode_persistent"
@@ -136,6 +142,11 @@ def main():
                 m if m <= 128 else triton.cdiv(max(m - 128 + 1, 0), bm) + 127
             ),
         )
+        paired = batch == 168 or (
+            args.general
+            and "up_row_tiles"
+            in namespace["get_kernel_config_gluon"](rows, 3072, 2944, rd)
+        )
         for flag in (False, True):
             namespace["_GPT_OSS_FC2_ACTIVATION_CACHE"] = flag
             for declared in (False, True):
@@ -170,9 +181,9 @@ def main():
                         row = records[-1]
                         assert not row["persistent"] and not row["cache"]
                         assert row["WEIGHT_K_LIMIT"] == 0 and row["zero_pad_n"] == (
-                            batch == 168
-                        )
-                        assert row["sparse"] == row["packed"] == (batch == 168)
+                            paired
+                        ), (batch, args.general, row)
+                        assert row["sparse"] == row["packed"] == (paired)
                         x = torch.empty(
                             (rows, 1536), dtype=torch.float8_e4m3fn, device="meta"
                         )
@@ -206,8 +217,9 @@ def main():
                         expected = flag and declared and batch == 168
                         assert row["cache"] == row["persistent"] == expected
                         assert row["N_ITERS"] == (2 if expected else 1)
+                        assert row["NUM_BUFFERS"] == (1 if expected else 2)
                         assert row["WEIGHT_K_LIMIT"] == (
-                            1440 if declared and batch == 168 else 0
+                            1440 if declared and (batch == 168 or args.general) else 0
                         )
                         assert (
                             row["stride_w_e"],
@@ -247,6 +259,7 @@ def main():
         actual_wrapper_cases=cases,
         launch_records=len(records),
         cached_primary_launches=engaged,
+        B12_general_flags=args.general,
         records=records,
         caveat="Actual wrapper/config/allocation/transpose with meta tensors; GPU launches are substituted.",
     )

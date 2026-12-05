@@ -56,13 +56,17 @@ def wrapper(monkeypatch):
                 if bound["APPLY_SWIGLU"]:
                     assert not self.persistent
                     assert bound["WEIGHT_K_LIMIT"] == 0
-                    assert bound["ZERO_PAD_N"] == (bound["num_tokens"] == 672)
+                    assert bound["ZERO_PAD_N"] == (
+                        bound["num_tokens"] == 672
+                        or (mod._MOE_GENERAL_FC1 and bound["BLOCK_M"] == 32)
+                    )
                     state["fc1"] += 1
                 else:
                     assert bound["WEIGHT_K_LIMIT"] == state["expected_weight_bound"]
                     enabled = (
                         mod._GPT_OSS_FC2_ACTIVATION_CACHE
                         and bound["WEIGHT_K_LIMIT"] == 1440
+                        and bound["num_tokens"] == 672
                     )
                     assert self.persistent == enabled
                     assert bound["N"] == 2880 and bound["K"] == 1536
@@ -75,7 +79,7 @@ def wrapper(monkeypatch):
                             "NUM_BUFFERS",
                             "num_warps",
                         )
-                    ) == (16, 256, 256, 2, 4)
+                    ) == (16, 256, 256, 1 if self.persistent else 2, 4)
                     if self.persistent:
                         assert bound["CACHE_ACTIVATIONS"] and bound["N_ITERS"] == 2
                         assert bound["num_blocks_n"] == 12
@@ -111,7 +115,9 @@ def enabled(mod, flag):
 
 
 def stages(mod, state, case, weights, flag):
-    state["expected_weight_bound"] = 1440 if case[0].shape[0] == 672 else 0
+    state["expected_weight_bound"] = (
+        1440 if case[0].shape[0] == 672 or mod._MOE_GENERAL_FC2 else 0
+    )
     with enabled(mod, flag):
         intermediate = up(partial(mod.moe_gemm_a8w4, zero_padded_N=2880), case, weights)
         fc2 = partial(mod.moe_gemm_a8w4, zero_padded_K=1440)
