@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "N_TAIL_WMMA",
     ],
 )
 
@@ -962,12 +963,8 @@ def _sparse_wmma_rows(x, w, scales, acc, second):
     return gl.convert_layout(result, parent, assert_trivial=True)
 
 
-@gluon.jit(
-    launch_metadata=matmul_launch_metadata,
-    do_not_specialize=["num_tokens"],
-    repr=_moe_gemm_a8w4_decode_repr,
-)
-def _moe_gemm_a8w4_decode(
+@gluon.jit
+def _moe_gemm_a8w4_decode_tile(
     Y,
     stride_y_m,
     stride_y_n,
@@ -1039,6 +1036,8 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    N_TAIL_ONLY: gl.constexpr = False,
+    N_FULL_BLOCK_N: gl.constexpr = 256,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1087,6 +1086,10 @@ def _moe_gemm_a8w4_decode(
     else:
         unpadded_m = grid_m
     pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
+    if N_TAIL_ONLY:
+        gl.static_assert(not APPLY_SWIGLU and XCD_SWIZZLE == 1)
+        gl.static_assert(BLOCK_N == 64 and N_FULL_BLOCK_N == 256)
+        pid_n = (grid_n - 1) * (N_FULL_BLOCK_N // BLOCK_N)
     # unpack expert data
     expt_data = gl.load(ExptData + pid_m)
     if XCD_SWIZZLE == 1 and expt_data == -1:
@@ -1907,6 +1910,231 @@ def _moe_gemm_a8w4_decode(
             mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[None, :]
             offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
             gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
+
+
+@gluon.jit(
+    launch_metadata=matmul_launch_metadata,
+    do_not_specialize=["num_tokens"],
+    repr=_moe_gemm_a8w4_decode_repr,
+)
+def _moe_gemm_a8w4_decode(
+    Y,
+    stride_y_m,
+    stride_y_n,
+    X,
+    stride_x_m,
+    stride_x_k,
+    XMxScale,
+    stride_x_mx_m,
+    stride_x_mx_k,
+    W,
+    stride_w_e,
+    stride_w_n,
+    stride_w_k,
+    WMxScale,
+    stride_w_mx_e,
+    stride_w_mx_n,
+    stride_w_mx_k,
+    X_static_scale,
+    Quant_static_scale,
+    B,
+    stride_b_e,  # Bias
+    Gammas,
+    num_tokens,
+    N,
+    K,  # shapes
+    # expt data
+    GatherIndx,
+    ExptHist,
+    ExptOffs,
+    ExptOffsSum,
+    ExptData,
+    # true grid size
+    grid_m,
+    grid_n,
+    # fused activation function
+    APPLY_SWIGLU: gl.constexpr,
+    alpha: gl.constexpr,
+    limit: gl.constexpr,
+    ACTIVATION_REDUCTION_N: gl.constexpr,
+    SWIGLU_ADD_RESIDUAL: gl.constexpr,
+    # MoE config
+    N_EXPTS_ACT: gl.constexpr,
+    # optimization config
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    XCD_SWIZZLE: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    # One of ["GFX1250", None]
+    SWIZZLE_MX_SCALE: gl.constexpr,
+    X_SCALE_TDM: gl.constexpr,
+    PRESHUFFLED: gl.constexpr,
+    CLAMP_BOUNDS: gl.constexpr,
+    num_warps: gl.constexpr,
+    UPCAST_INDICES: gl.constexpr = False,
+    YMxScale=None,
+    stride_y_mx_m=0,
+    stride_y_mx_n=0,
+    HAS_MX_OUT: gl.constexpr = False,
+    # Expert-parallel combine: (M,) int32 destination row in `Y` for each sorted
+    # row, negative where the row must not be delivered. See EP_SCATTER.
+    DstRow=None,
+    EP_SCATTER: gl.constexpr = False,
+    # Row extent of the combine window, so an out-of-range index is droppable.
+    Y_ROWS=0,
+    ROW_TILE_FACTOR: gl.constexpr = 1,
+    SPARSE_ROW_WMMA: gl.constexpr = False,
+    SPARSE_ROW_EPILOGUE: gl.constexpr = False,
+    PACKED_EPILOGUE_STORE: gl.constexpr = False,
+    ZERO_PAD_N: gl.constexpr = False,
+    WEIGHT_K_LIMIT: gl.constexpr = 0,
+    N_TAIL_WMMA: gl.constexpr = False,
+):
+
+    if N_TAIL_WMMA:
+        gl.static_assert(not APPLY_SWIGLU and ROW_TILE_FACTOR == 1)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and BLOCK_K == 256)
+        gl.static_assert(num_warps == 4 and NUM_BUFFERS == 2 and XCD_SWIZZLE == 1)
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and not EP_SCATTER and not HAS_MX_OUT)
+        gl.static_assert(GatherIndx is None and XMxScale is None)
+        gl.static_assert(Y.dtype.element_ty == gl.bfloat16)
+        # The public wrapper checks the runtime output strides.
+    # Keep the narrow tile's descriptor and register lifetimes separate.
+    if N_TAIL_WMMA and gl.program_id(0) % grid_n == grid_n - 1:
+        _moe_gemm_a8w4_decode_tile(
+            Y=Y,
+            stride_y_m=stride_y_m,
+            stride_y_n=stride_y_n,
+            X=X,
+            stride_x_m=stride_x_m,
+            stride_x_k=stride_x_k,
+            XMxScale=XMxScale,
+            stride_x_mx_m=stride_x_mx_m,
+            stride_x_mx_k=stride_x_mx_k,
+            W=W,
+            stride_w_e=stride_w_e,
+            stride_w_n=stride_w_n,
+            stride_w_k=stride_w_k,
+            WMxScale=WMxScale,
+            stride_w_mx_e=stride_w_mx_e,
+            stride_w_mx_n=stride_w_mx_n,
+            stride_w_mx_k=stride_w_mx_k,
+            X_static_scale=X_static_scale,
+            Quant_static_scale=Quant_static_scale,
+            B=B,
+            stride_b_e=stride_b_e,
+            Gammas=Gammas,
+            num_tokens=num_tokens,
+            N=N,
+            K=K,
+            GatherIndx=GatherIndx,
+            ExptHist=ExptHist,
+            ExptOffs=ExptOffs,
+            ExptOffsSum=ExptOffsSum,
+            ExptData=ExptData,
+            grid_m=grid_m,
+            grid_n=grid_n,
+            APPLY_SWIGLU=APPLY_SWIGLU,
+            alpha=alpha,
+            limit=limit,
+            ACTIVATION_REDUCTION_N=ACTIVATION_REDUCTION_N,
+            SWIGLU_ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL,
+            N_EXPTS_ACT=N_EXPTS_ACT,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=64,
+            BLOCK_K=BLOCK_K,
+            XCD_SWIZZLE=XCD_SWIZZLE,
+            NUM_BUFFERS=NUM_BUFFERS,
+            SWIZZLE_MX_SCALE=SWIZZLE_MX_SCALE,
+            X_SCALE_TDM=X_SCALE_TDM,
+            PRESHUFFLED=PRESHUFFLED,
+            CLAMP_BOUNDS=CLAMP_BOUNDS,
+            num_warps=num_warps,
+            UPCAST_INDICES=UPCAST_INDICES,
+            YMxScale=YMxScale,
+            stride_y_mx_m=stride_y_mx_m,
+            stride_y_mx_n=stride_y_mx_n,
+            HAS_MX_OUT=HAS_MX_OUT,
+            DstRow=DstRow,
+            EP_SCATTER=EP_SCATTER,
+            Y_ROWS=Y_ROWS,
+            ROW_TILE_FACTOR=ROW_TILE_FACTOR,
+            SPARSE_ROW_WMMA=SPARSE_ROW_WMMA,
+            SPARSE_ROW_EPILOGUE=SPARSE_ROW_EPILOGUE,
+            PACKED_EPILOGUE_STORE=PACKED_EPILOGUE_STORE,
+            ZERO_PAD_N=ZERO_PAD_N,
+            WEIGHT_K_LIMIT=WEIGHT_K_LIMIT,
+            N_TAIL_ONLY=True,
+            N_FULL_BLOCK_N=BLOCK_N,
+        )
+    else:
+        _moe_gemm_a8w4_decode_tile(
+            Y=Y,
+            stride_y_m=stride_y_m,
+            stride_y_n=stride_y_n,
+            X=X,
+            stride_x_m=stride_x_m,
+            stride_x_k=stride_x_k,
+            XMxScale=XMxScale,
+            stride_x_mx_m=stride_x_mx_m,
+            stride_x_mx_k=stride_x_mx_k,
+            W=W,
+            stride_w_e=stride_w_e,
+            stride_w_n=stride_w_n,
+            stride_w_k=stride_w_k,
+            WMxScale=WMxScale,
+            stride_w_mx_e=stride_w_mx_e,
+            stride_w_mx_n=stride_w_mx_n,
+            stride_w_mx_k=stride_w_mx_k,
+            X_static_scale=X_static_scale,
+            Quant_static_scale=Quant_static_scale,
+            B=B,
+            stride_b_e=stride_b_e,
+            Gammas=Gammas,
+            num_tokens=num_tokens,
+            N=N,
+            K=K,
+            GatherIndx=GatherIndx,
+            ExptHist=ExptHist,
+            ExptOffs=ExptOffs,
+            ExptOffsSum=ExptOffsSum,
+            ExptData=ExptData,
+            grid_m=grid_m,
+            grid_n=grid_n,
+            APPLY_SWIGLU=APPLY_SWIGLU,
+            alpha=alpha,
+            limit=limit,
+            ACTIVATION_REDUCTION_N=ACTIVATION_REDUCTION_N,
+            SWIGLU_ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL,
+            N_EXPTS_ACT=N_EXPTS_ACT,
+            BLOCK_M=BLOCK_M,
+            BLOCK_N=BLOCK_N,
+            BLOCK_K=BLOCK_K,
+            XCD_SWIZZLE=XCD_SWIZZLE,
+            NUM_BUFFERS=NUM_BUFFERS,
+            SWIZZLE_MX_SCALE=SWIZZLE_MX_SCALE,
+            X_SCALE_TDM=X_SCALE_TDM,
+            PRESHUFFLED=PRESHUFFLED,
+            CLAMP_BOUNDS=CLAMP_BOUNDS,
+            num_warps=num_warps,
+            UPCAST_INDICES=UPCAST_INDICES,
+            YMxScale=YMxScale,
+            stride_y_mx_m=stride_y_mx_m,
+            stride_y_mx_n=stride_y_mx_n,
+            HAS_MX_OUT=HAS_MX_OUT,
+            DstRow=DstRow,
+            EP_SCATTER=EP_SCATTER,
+            Y_ROWS=Y_ROWS,
+            ROW_TILE_FACTOR=ROW_TILE_FACTOR,
+            SPARSE_ROW_WMMA=SPARSE_ROW_WMMA,
+            SPARSE_ROW_EPILOGUE=SPARSE_ROW_EPILOGUE,
+            PACKED_EPILOGUE_STORE=PACKED_EPILOGUE_STORE,
+            ZERO_PAD_N=ZERO_PAD_N,
+            WEIGHT_K_LIMIT=WEIGHT_K_LIMIT,
+            N_TAIL_ONLY=False,
+            N_FULL_BLOCK_N=BLOCK_N,
+        )
 
 
 def _gather_idx_dtype(gather_indx):

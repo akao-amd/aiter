@@ -35,6 +35,7 @@ from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
+_GPT_OSS_FC2_N_TAIL_WMMA = os.environ.get("AITER_GPT_OSS_FC2_N_TAIL_WMMA", "0") == "1"
 _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") == "1"
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
@@ -673,6 +674,16 @@ def moe_gemm_a8w4(
         and quant_static_scale is None
     ):
         weight_k_limit = zero_padded_K
+    n_tail_wmma = (
+        _GPT_OSS_FC2_N_TAIL_WMMA
+        and weight_k_limit == 1440
+        and row_tile_factor == 1
+        and config["block_m"] == 16
+        and config["xcd_swizzle"] == 1
+        and stride_y_n == 1
+        and stride_y_m == 2880
+        and y_ptr.dtype == torch.bfloat16
+    )
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:
@@ -821,6 +832,7 @@ def moe_gemm_a8w4(
             ),
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
+            N_TAIL_WMMA=n_tail_wmma,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(

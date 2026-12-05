@@ -35,6 +35,7 @@ def parse_args():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--power-output", type=Path)
     parser.add_argument("--describe", action="store_true")
+    parser.add_argument("--fc2-n-tail-wmma", action="store_true")
     args = parser.parse_args()
     if min(args.pool, args.calls, args.rounds) < 1 or args.calls % args.pool:
         parser.error("Pool/calls/rounds must be positive; calls a multiple of pool")
@@ -46,6 +47,20 @@ def parse_args():
 
 
 def candidate_configs(args):
+    if getattr(args, "fc2_n_tail_wmma", False):
+        return [
+            dict(
+                block_m=16,
+                block_n=256,
+                block_k=256,
+                num_buffers=2,
+                num_warps=4,
+                row_tile_factor=1,
+                weight_k_limit=1440,
+                n_tail_wmma=enabled,
+            )
+            for enabled in (False, True)
+        ]
     return [
         dict(
             block_m=16,
@@ -64,7 +79,7 @@ def work_proxy(hist, candidate):
     """FC2 logical byte requests only; measured gross energy includes full MoE."""
     tiles = sum((count + 15) // 16 for count in hist)
     weight_k = candidate.get("weight_k_limit") or 1536
-    return dict(
+    result = dict(
         active_experts=sum(count > 0 for count in hist),
         compute_row_tiles=tiles,
         compute_ctas=tiles * 12,
@@ -75,11 +90,23 @@ def work_proxy(hist, candidate):
         weight_bytes_proxy=tiles * 2880 * weight_k // 2,
         weight_scale_bytes_proxy=tiles * 2880 * 1536 // 32,
     )
+    if "n_tail_wmma" in candidate:
+        columns = 11 * 256 + (64 if candidate["n_tail_wmma"] else 256)
+        result.update(
+            matrix_column_extent=columns,
+            matrix_flops_proxy=2 * tiles * 16 * columns * 1536,
+            n_tail_extent=64 if candidate["n_tail_wmma"] else 256,
+            output_bytes_proxy=sum(hist) * 2880 * 2,
+        )
+    return result
 
 
 def main():
     args = parse_args()
     configs = candidate_configs(args)
+    candidate_set = (
+        "narrow_N_tail_B11zk" if args.fc2_n_tail_wmma else "zero_weight_K_B8"
+    )
     if not configs:
         raise ValueError("No selected candidate matches filters")
     if args.describe:
@@ -89,7 +116,7 @@ def main():
                     brief="v1 + Amendment 1",
                     batch=168,
                     candidates=configs,
-                    candidate_set="zero_weight_K_B8",
+                    candidate_set=candidate_set,
                     operation=args.operation,
                     phase_seconds=args.seconds,
                     exclusive="gpus: 1x",
@@ -105,7 +132,10 @@ def main():
     import triton
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
+    if args.fc2_n_tail_wmma:
+        from ow_bench.fc2_n_tail_wmma_audit import LaunchAudit
+    else:
+        from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
     from ow_bench.power_sample import PowerSampler
     from op_tests.triton_tests.moe.test_moe_a8w4_up_row_tiles import (
         assert_exact,
@@ -128,6 +158,8 @@ def main():
     rd = next(iter(cases.values()))[2]
     baseline = stock_config(672, 2880, 1536, rd)
     baseline_effective = dict(baseline, row_tile_factor=1, weight_k_limit=0)
+    if args.fc2_n_tail_wmma:
+        baseline_effective.update(weight_k_limit=1440, n_tail_wmma=False)
     assert tuple(
         baseline_effective[key]
         for key in ("block_m", "block_n", "block_k", "num_buffers", "num_warps")
@@ -160,12 +192,20 @@ def main():
     def configured(candidate=None):
         nonlocal padding_decl
         effective = dict(baseline_effective)
-        effective["weight_k_limit"] = candidate["weight_k_limit"] if candidate else 0
+        effective["weight_k_limit"] = (
+            candidate["weight_k_limit"]
+            if candidate
+            else baseline_effective["weight_k_limit"]
+        )
+        if args.fc2_n_tail_wmma:
+            effective["n_tail_wmma"] = candidate["n_tail_wmma"] if candidate else False
         audit = LaunchAudit(kernel, effective)
         previous_decl = padding_decl
         padding_decl = effective["weight_k_limit"] or None
         try:
-            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
+            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit), patch.object(
+                mod, "_GPT_OSS_FC2_N_TAIL_WMMA", effective.get("n_tail_wmma", False)
+            ):
                 yield effective, audit
         finally:
             padding_decl = previous_decl
@@ -288,7 +328,12 @@ def main():
         for round_id in range(args.rounds):
             rng.shuffle(schedule)
             for pattern, candidate in schedule:
-                name = f"r{round_id}_{pattern}_wk{candidate['weight_k_limit']}"
+                arm = (
+                    f"nt{int(candidate['n_tail_wmma'])}"
+                    if args.fc2_n_tail_wmma
+                    else f"wk{candidate['weight_k_limit']}"
+                )
+                name = f"r{round_id}_{pattern}_{arm}"
                 case, expected = cases[pattern], stock[pattern]
                 before = measure(case, expected, None, name + "_A1")
                 result = measure(case, expected, candidate, name + "_B")
@@ -302,14 +347,22 @@ def main():
                         round=round_id,
                         pattern=pattern,
                         candidate=candidate,
-                        candidate_set="zero_weight_K",
+                        candidate_set=(
+                            candidate_set if args.fc2_n_tail_wmma else "zero_weight_K"
+                        ),
                         work_proxy=work_proxy(histograms[pattern], candidate),
                         baseline_work_proxy=work_proxy(
                             histograms[pattern],
-                            dict(
-                                block_n=baseline_effective["block_n"],
-                                block_k=baseline_effective["block_k"],
-                                row_tile_factor=baseline_effective["row_tile_factor"],
+                            (
+                                baseline_effective
+                                if args.fc2_n_tail_wmma
+                                else dict(
+                                    block_n=baseline_effective["block_n"],
+                                    block_k=baseline_effective["block_k"],
+                                    row_tile_factor=baseline_effective[
+                                        "row_tile_factor"
+                                    ],
+                                )
                             ),
                         ),
                         operation=args.operation,
