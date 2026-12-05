@@ -35,6 +35,7 @@ from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
+_GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -730,6 +731,11 @@ def moe_gemm_a8w4(
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
             ROW_TILE_FACTOR=row_tile_factor,
+            SPARSE_ROW_WMMA=(
+                _GPT_OSS_SPARSE_FC1_WMMA
+                and row_tile_factor == 2
+                and config["num_warps"] == 4
+            ),
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
