@@ -375,6 +375,25 @@ def main():
     def save():
         args.json.write_text(json.dumps(result, indent=2) + "\n")
 
+    def validate_and_record(fixture, **identity):
+        # Save provenance before a numerical assertion can abort the process.
+        # The original output gate still fails closed, before any timing arm.
+        result["active_correctness_case"] = identity
+        save()
+        print(json.dumps(dict(status="validating", **identity)), flush=True)
+        try:
+            record = validate_fixture(ua, fixture)
+        except Exception as error:
+            result["failed_correctness_case"] = dict(
+                **identity, error_type=type(error).__name__, error=str(error)
+            )
+            save()
+            raise
+        record.update(identity)
+        result["correctness"].append(record)
+        result.pop("active_correctness_case")
+        save()
+
     save()
     with torch.no_grad(), PowerSampler(args.power_jsonl):
         for dtype in (torch.int32, torch.int64):
@@ -390,16 +409,14 @@ def main():
                         output_fp8=fp8,
                         output_shift=shift,
                     )
-                    record = validate_fixture(ua, fixture)
-                    record.update(
+                    validate_and_record(
+                        fixture,
                         edge=True,
                         output_fp8=fp8,
                         output_shift=shift,
                         sinks=sinks,
                         seq_lens_dtype=str(dtype),
                     )
-                    result["correctness"].append(record)
-                    save()
                     del fixture
         for point, slots, live, context in (
             ("tp2-32k", 168, 168, 32768),
@@ -407,10 +424,7 @@ def main():
         ):
             for fp8 in (False, True):
                 fixture = make_fixture(slots, live, context, output_fp8=fp8)
-                record = validate_fixture(ua, fixture)
-                record.update(point=point, output_fp8=fp8, served=True)
-                result["correctness"].append(record)
-                save()
+                validate_and_record(fixture, point=point, output_fp8=fp8, served=True)
                 controls = {
                     name: timed_graph(ua, fixture, register, args.calls)
                     for name, register in (
