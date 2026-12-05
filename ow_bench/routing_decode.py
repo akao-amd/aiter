@@ -34,6 +34,7 @@ def main():
     mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
     mod.is_tdm_avail = lambda: False
     stock_dispatch = mod.get_moe_dispatch
+    failures = 0
 
     def bench(logits):
         mod.routing(logits, 4, sm_first=False)
@@ -56,7 +57,10 @@ def main():
             end.record()
             end.synchronize()
             measurements.append(start.elapsed_time(end) * 10)
-        return sorted(measurements)[len(measurements) // 2]
+        return dict(
+            median_us=sorted(measurements)[len(measurements) // 2],
+            samples_us=measurements,
+        )
 
     for batch in args.batches:
         for pattern in args.patterns:
@@ -77,7 +81,8 @@ def main():
                     batch=batch,
                     pattern=pattern,
                     warps=warps,
-                    a_before_us=before,
+                    a_before_us=before["median_us"],
+                    a_before_samples_us=before["samples_us"],
                 )
                 try:
                     with patch.object(mod, "get_moe_dispatch", dispatch):
@@ -94,12 +99,22 @@ def main():
                         graph.replay()
                         torch.cuda.synchronize()
                         assert_exact(replay, stock)
-                        record.update(status="pass", b_us=bench(logits))
+                        candidate_timing = bench(logits)
+                        record.update(
+                            status="pass",
+                            b_us=candidate_timing["median_us"],
+                            b_samples_us=candidate_timing["samples_us"],
+                        )
                 except Exception as error:
                     record.update(status="fail", error=str(error)[:3000])
+                    failures += 1
                 mod._GPT_OSS_FUSED_ROUTING = False
-                record["a_after_us"] = bench(logits)
+                after = bench(logits)
+                record["a_after_us"] = after["median_us"]
+                record["a_after_samples_us"] = after["samples_us"]
                 print(json.dumps(record), flush=True)
+    if failures:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
