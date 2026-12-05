@@ -20,6 +20,9 @@ def parse_args():
     parser.add_argument("--block-n", nargs="+", type=int, default=[128, 256])
     parser.add_argument("--block-k", nargs="+", type=int, default=[128, 256])
     parser.add_argument("--buffers", nargs="+", type=int, default=[2, 3])
+    parser.add_argument(
+        "--candidate-set", choices=["paired", "row_work"], default="paired"
+    )
     parser.add_argument("--pool", type=int, default=4)
     parser.add_argument("--calls", type=int, default=32)
     parser.add_argument("--seconds", type=float, default=8.0)
@@ -54,13 +57,57 @@ def parse_args():
 
 
 def candidate_configs(args):
-    # Keep only previously tested paired configurations selected for energy evidence.
-    choices = [(128, 128, 3), (256, 128, 2), (256, 256, 2)]
+    # Each choice passed the REQ08 launch and exact output audits.
+    choices = (
+        [(128, 128, 3, 2), (128, 128, 3, 1), (256, 128, 2, 1)]
+        if args.candidate_set == "row_work"
+        else [(128, 128, 3, 2), (256, 128, 2, 2), (256, 256, 2, 2)]
+    )
     return [
-        dict(block_n=n, block_k=k, num_buffers=b, num_warps=4, row_tile_factor=2)
-        for n, k, b in choices
+        dict(block_n=n, block_k=k, num_buffers=b, num_warps=4, row_tile_factor=f)
+        for n, k, b, f in choices
         if n in args.block_n and k in args.block_k and b in args.buffers
     ]
+
+
+def candidate_lookup(stock_config, candidate):
+    def lookup(*pos, **kwargs):
+        cfg = stock_config(*pos, **kwargs)
+        if candidate is not None and pos[1:3] == (3072, 2944):
+            cfg = dict(cfg)
+            cfg.update(
+                block_n=candidate["block_n"],
+                block_k=candidate["block_k"],
+                num_buffers=candidate["num_buffers"],
+                num_warps=4,
+                persistent_iters=1,
+            )
+            if candidate["row_tile_factor"] == 2:
+                cfg["up_row_tiles"] = dict(
+                    factor=2,
+                    block_n=candidate["block_n"],
+                    block_k=candidate["block_k"],
+                    num_buffers=candidate["num_buffers"],
+                )
+        return cfg
+
+    return lookup
+
+
+def work_proxy(hist, candidate):
+    """Count useful tile work; exclude early-return routing-map programs."""
+    bm = 16 * candidate["row_tile_factor"]
+    tiles = sum((count + bm - 1) // bm for count in hist)
+    padded_k = math.ceil(2944 / candidate["block_k"]) * candidate["block_k"]
+    return dict(
+        active_experts=sum(count > 0 for count in hist),
+        compute_row_tiles=tiles,
+        compute_ctas=tiles * (3072 // candidate["block_n"]),
+        padded_matrix_rows=tiles * bm,
+        padded_k=padded_k,
+        matrix_flops_proxy=2 * tiles * bm * 3072 * padded_k,
+        weight_bytes_proxy=tiles * 3072 * padded_k // 2,
+    )
 
 
 def main():
@@ -75,6 +122,7 @@ def main():
                     brief="v1 + Amendment 1",
                     batch=168,
                     candidates=configs,
+                    candidate_set=args.candidate_set,
                     operation=args.operation,
                     phase_seconds=args.seconds,
                     exclusive="gpus: 1x",
@@ -130,30 +178,13 @@ def main():
 
     @contextmanager
     def configured(candidate=None):
-        def lookup(*pos, **kwargs):
-            cfg = stock_config(*pos, **kwargs)
-            if candidate is not None and pos[1:3] == (3072, 2944):
-                cfg = dict(cfg)
-                cfg.update(
-                    block_n=candidate["block_n"],
-                    block_k=candidate["block_k"],
-                    num_buffers=candidate["num_buffers"],
-                    num_warps=4,
-                    persistent_iters=1,
-                    up_row_tiles=dict(
-                        factor=2,
-                        block_n=candidate["block_n"],
-                        block_k=candidate["block_k"],
-                        num_buffers=candidate["num_buffers"],
-                    ),
-                )
-            return cfg
-
-        effective = effective_config(lookup(672, 3072, 2944, rd), True)
+        lookup = candidate_lookup(stock_config, candidate)
+        paired = candidate is None or candidate["row_tile_factor"] == 2
+        effective = effective_config(lookup(672, 3072, 2944, rd), paired)
         audit = LaunchAudit(kernel, effective)
         with patch.object(mod, "get_kernel_config_gluon", lookup), patch.object(
             mod, "_moe_gemm_a8w4_decode_gluon", audit
-        ):
+        ), patch.object(mod, "_32K_MOE_UP_ROW_TILES", paired):
             yield effective, audit
 
     with configured():
@@ -187,6 +218,9 @@ def main():
             )
 
     full = args.operation == "full_moe"
+    histograms = {
+        pattern: case[2].expt_hist.tolist() for pattern, case in cases.items()
+    }
 
     def capture(case, expected):
         for bank in range(args.pool):
@@ -271,7 +305,7 @@ def main():
         for round_id in range(args.rounds):
             rng.shuffle(schedule)
             for pattern, candidate in schedule:
-                name = f"r{round_id}_{pattern}_n{candidate['block_n']}k{candidate['block_k']}b{candidate['num_buffers']}"
+                name = f"r{round_id}_{pattern}_n{candidate['block_n']}k{candidate['block_k']}b{candidate['num_buffers']}r{candidate['row_tile_factor']}"
                 case, expected = cases[pattern], stock[pattern]
                 before = measure(case, expected, None, name + "_A1")
                 result = measure(case, expected, candidate, name + "_B")
@@ -285,6 +319,16 @@ def main():
                         round=round_id,
                         pattern=pattern,
                         candidate=candidate,
+                        candidate_set=args.candidate_set,
+                        work_proxy=work_proxy(histograms[pattern], candidate),
+                        baseline_work_proxy=work_proxy(
+                            histograms[pattern],
+                            dict(
+                                block_n=baseline_effective["block_n"],
+                                block_k=baseline_effective["block_k"],
+                                row_tile_factor=baseline_effective["row_tile_factor"],
+                            ),
+                        ),
                         operation=args.operation,
                         baseline_config=baseline,
                         baseline_effective_config=baseline_effective,
