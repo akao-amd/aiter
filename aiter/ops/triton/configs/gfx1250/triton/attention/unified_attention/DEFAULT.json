@@ -304,7 +304,11 @@
     "any": {
       "num_warps": 1,
       "num_stages": 3,
-      "waves_per_eu": 2
+      "waves_per_eu": 2,
+      "PRIMARY_DECODE_SPLIT": {
+        "NUM_SEQS": 168,
+        "NUM_SEGMENTS": 2
+      }
     }
   }
 }

@@ -332,6 +332,12 @@ specialised producer takes.
   softcap, ALiBi, qq_bias or output scale.
   Its batch must fit grid axis 1 (at most 65535 slots); larger batches use 3D.
 - `AITER_UA_DECODE_2H=0` turns the producer off. It is read at import.
+- `AITER_UA_PRIMARY_DECODE_SPLIT=1` enables the optional `PRIMARY_DECODE_SPLIT`
+  object in that producer's row. `NUM_SEQS` matches metadata slots, including
+  graph padding. `NUM_SEGMENTS` replaces the split before scratch allocation.
+  The wrapper applies it only to gfx1250 Gluon FP8 Q/K/V, 32 query heads,
+  4 KV heads and a call supported by the selected two-head producer.
+  gfx1250 sets 168 slots to 2 segments. The flag is off by default.
 
 `attn_3d` launch keys (Triton). These keys change how the 3D kernel is launched,
 not what it stores. The wrapper pops them before the launch, and a row without

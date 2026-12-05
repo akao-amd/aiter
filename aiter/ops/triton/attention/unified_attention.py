@@ -64,6 +64,8 @@ except:  # noqa: E722
 
 # Max NUM_SEGMENTS the gluon reduce holds in-thread; larger split counts fall back to the Triton reduce_segments.
 _GLUON_REDUCE_MAX_SEGMENTS = 8
+# BRIEF.md v1 + Amendment1: test lower split setup/merge work at the serving cap.
+_UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -753,6 +755,9 @@ def unified_attention(
             if use_gluon_3d
             else _select_triton_split_decode(params, TILE_SIZE, NUM_SEGMENTS)
         )
+        NUM_SEGMENTS = _gfx1250_primary_decode_split(
+            params, backend, split_decode, TILE_SIZE, NUM_SEGMENTS
+        )
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -1132,6 +1137,28 @@ def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) ->
         and v.stride(3) == 1
         and v.stride(2) == 64
     )
+
+
+def _gfx1250_primary_decode_split(
+    params: _UAParams, backend: str, producer, tile_size: int, num_segments: int
+) -> int:
+    """Apply the opt-in split row only to the measured TP2 full-decode shape."""
+    if not (
+        _UA_PRIMARY_DECODE_SPLIT
+        and DEVICE_ARCH == "gfx1250"
+        and backend == "gluon"
+        and producer is _unified_attention_decode_2h
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.q_dtype == e4m3_dtype
+        and decode_2h_supported(params, tile_size, num_segments)
+    ):
+        return num_segments
+    config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    row = config.get("PRIMARY_DECODE_SPLIT")
+    if row is not None and params.num_seqs == row["NUM_SEQS"]:
+        return int(row["NUM_SEGMENTS"])
+    return num_segments
 
 
 def _unified_attention_decode_2h(
