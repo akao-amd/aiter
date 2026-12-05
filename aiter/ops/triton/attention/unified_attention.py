@@ -1257,6 +1257,8 @@ def _unified_attention_decode_2h_tdm(
     """Stage two adjacent KV heads in LDS and write stock FP32 split partials."""
     config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
     row = config["TDM_STAGING"]
+    # The LDS ring overwrites only after the prior one-wave register loads.
+    assert row["num_warps"] == 1, "TDM decode staging requires one wave"
     kernel_unified_attention_decode_2h_tdm[
         (params.num_kv_heads // 2, params.num_seqs, NUM_SEGMENTS)
     ](

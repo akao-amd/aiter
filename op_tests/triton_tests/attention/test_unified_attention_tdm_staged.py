@@ -336,6 +336,46 @@ def test_missing_optional_row_falls_back(gfx1250):
     assert not ua.decode_2h_tdm_supported(params(), 64, 2)
 
 
+@pytest.mark.parametrize("warps", [2, 4])
+def test_tdm_multiple_waves_rejected_before_launch(gfx1250, warps):
+    original = ua.get_unified_attention_config
+
+    def wrong_wave_count(*args, **kw):
+        config = original(*args, **kw)
+        if args[0] == "attn_decode_2h":
+            config["TDM_STAGING"] = dict(config["TDM_STAGING"], num_warps=warps)
+        return config
+
+    gfx1250.setattr(ua, "get_unified_attention_config", wrong_wave_count)
+    gfx1250.setattr(ua, "_UA_TDM_STAGED", True)
+    with pytest.raises(AssertionError, match="requires one wave"):
+        ua.unified_attention(**dict(metadata_case(), skip_reduce=True))
+
+
+def test_empty_stock_nan_bytes_and_positive_length_gate():
+    from ow_bench.attention_tdm_staged import exact, parity
+
+    active = torch.tensor([True, True, False, False])
+    stock = torch.ones((4, 2, 3), dtype=torch.bfloat16)
+    stock[~active] = float("nan")
+    candidate = stock.clone()
+    gate = parity(candidate, stock, active)
+    assert gate["active_rows"] == gate["empty_rows"] == 2
+    assert gate["empty_bytes_exact"] and gate["relative_rms"] == 0
+    assert exact(candidate, stock, active)["exact"]
+    for value, mask in ((float("nan"), active), (1.0078125, active), (0.0, ~active)):
+        bad = candidate.clone()
+        bad[mask] = value
+        with pytest.raises(AssertionError):
+            parity(bad, stock, active)
+    bad = candidate.clone()
+    bad.view(torch.uint8)[2, 0, 0] ^= 1
+    with pytest.raises(AssertionError):
+        parity(bad, stock, active)
+    with pytest.raises(AssertionError):
+        parity(candidate, stock, torch.ones_like(active))
+
+
 def test_triton_backend_keeps_stock(gfx1250):
     gfx1250.setattr(ua, "_UA_TDM_STAGED", True)
     launches = []
@@ -421,3 +461,51 @@ def test_gpu_tdm_served_and_content_replay(name, fmt):
     assert result["eager"]["relative_rms"] <= 0.002
     assert result["graphs_exact"] and result["guards_intact"]
     assert all(row["fresh_exact"] for row in result["replays"])
+
+
+@pytest.mark.parametrize("field", ["k", "v"])
+@pytest.mark.parametrize("length", [1, 65])
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="native gfx1250 required")
+def test_gpu_nan_tail_transport_equivalence(field, length):
+    if ua.DEVICE_ARCH != "gfx1250":
+        pytest.skip("gfx1250 TDM decode only")
+    from ow_bench.attention_tdm_staged import (
+        Spec,
+        active_mask,
+        exact,
+        make_fixture,
+        parity,
+        prelaunch,
+        steer,
+    )
+
+    spec = Spec("nan-tail", 48, 1, length, length, 2048)
+    with torch.no_grad():
+        fixture = make_fixture(spec)
+        call, active, records = fixture["call"], active_mask(fixture), []
+        clean = {}
+        for name, enabled in (("stock", False), ("tdm", True)):
+            with steer(ua, enabled, spec, records):
+                ua.unified_attention(**call)
+            clean[name] = call["out"].clone()
+        parity(clean["tdm"], clean["stock"], active)
+        page = int(fixture["table_cpu"][0, length // 64])
+        call[field][page, length % 64 :].fill_(float("nan"))
+        values = {}
+        for name, enabled in (("stock", False), ("tdm", True)):
+            with steer(ua, enabled, spec, records):
+                ua.unified_attention(**call)
+            values[name] = call["out"].clone()
+        assert torch.equal(
+            torch.isnan(values["tdm"].float()), torch.isnan(values["stock"].float())
+        )
+        if field == "k":
+            exact(values["stock"], clean["stock"], active)
+            exact(values["tdm"], clean["tdm"], active)
+        else:
+            assert bool(torch.isnan(values["stock"].float()[active]).all())
+        assert torch.equal(
+            values["tdm"].view(torch.uint8)[~active],
+            values["stock"].view(torch.uint8)[~active],
+        )
+        prelaunch(fixture)

@@ -284,10 +284,20 @@ def prelaunch(fixture, q_changed=False):
     guards(fixture, q_changed)
 
 
-def relative(actual, expected):
-    difference = actual.float() - expected.float()
+def active_mask(fixture):
+    return fixture["call"]["seqused_k"] > 0
+
+
+def relative(actual, expected, active=None):
+    a, b = actual.float(), expected.float()
+    if active is not None:
+        assert active.dtype == torch.bool and active.shape == (actual.shape[0],)
+        a, b = a[active], b[active]
+    assert a.shape == b.shape and a.numel() > 0
+    assert bool(torch.isfinite(a).all() & torch.isfinite(b).all())
+    difference = a - b
     rms = difference.square().mean().sqrt().item()
-    denom = expected.float().square().mean().sqrt().item()
+    denom = b.square().mean().sqrt().item()
     value = rms / max(denom, 1e-12)
     assert math.isfinite(value)
     return dict(
@@ -298,22 +308,36 @@ def relative(actual, expected):
     )
 
 
-def parity(actual, stock):
-    record = relative(actual, stock)
+def parity(actual, stock, active):
+    assert actual.shape == stock.shape
+    assert active.dtype == torch.bool and active.shape == (actual.shape[0],)
+    assert bool(active.any())
+    # REQ18r1 established stock NaNs in zero-length rows. Their bytes must agree;
+    # every positive-length row still passes the original finite numerical gates.
+    assert torch.equal(
+        actual.view(torch.uint8)[~active], stock.view(torch.uint8)[~active]
+    )
+    record = relative(actual, stock, active)
     assert record["relative_rms"] <= RMS_LIMIT, record
-    torch.testing.assert_close(actual.float(), stock.float(), atol=0.015, rtol=0.01)
+    torch.testing.assert_close(
+        actual.float()[active], stock.float()[active], atol=0.015, rtol=0.01
+    )
     return dict(
         status="pass",
         **record,
         fixed_rms_limit=RMS_LIMIT,
         element_atol=0.015,
         element_rtol=0.01,
+        active_rows=int(active.sum().item()),
+        empty_rows=int((~active).sum().item()),
+        empty_bytes_exact=True,
     )
 
 
-def exact(actual, expected):
+def exact(actual, expected, active=None):
     assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
-    assert bool(torch.isfinite(actual.float()).all())
+    values = actual.float() if active is None else actual.float()[active]
+    assert values.numel() > 0 and bool(torch.isfinite(values).all())
     return dict(status="pass", exact=True, finite=True)
 
 
@@ -442,11 +466,22 @@ def steer(ua, enabled, spec, records):
 def repo_reference(fixture):
     call = fixture["call"]
     reference = sweep.load_attention_reference().ref_paged_attn
-    return sweep.reference(call, fixture["lengths"], reference)
+    rows = []
+    for row, length in enumerate(fixture["lengths"]):
+        if length:
+            local = dict(
+                call,
+                q=call["q"][row : row + 1],
+                block_table=call["block_table"][row : row + 1],
+            )
+            rows.append(sweep.reference(local, [length], reference))
+    assert rows
+    return torch.cat(rows)
 
 
 def validate_fixture(ua, fixture):
     spec, call, records = fixture["spec"], fixture["call"], []
+    active = active_mask(fixture)
     prelaunch(fixture)
     with steer(ua, False, spec, records):
         ua.unified_attention(**call)
@@ -454,11 +489,30 @@ def validate_fixture(ua, fixture):
     with steer(ua, True, spec, records):
         ua.unified_attention(**call)
     candidate = call["out"].clone()
-    eager = parity(candidate, stock)
+    print(
+        json.dumps(
+            dict(
+                kind="eager_output_diagnostic",
+                point=spec.name,
+                format=fixture["format"],
+                active_rows=int(active.sum().item()),
+                empty_rows=int((~active).sum().item()),
+                nonfinite_elements_by_row={
+                    name: (~torch.isfinite(value.float())).flatten(1).sum(1).tolist()
+                    for name, value in (("stock", stock), ("tdm", candidate))
+                },
+            )
+        ),
+        flush=True,
+    )
+    eager = parity(candidate, stock, active)
     assert [r["role"] for r in records] == ["stock", "reduce", "tdm", "reduce"]
     oracle = repo_reference(fixture)
     scale = call.get("output_scale", 1.0)
-    stock_dequant, candidate_dequant = stock.float() * scale, candidate.float() * scale
+    stock_dequant, candidate_dequant = (
+        stock.float()[active] * scale,
+        candidate.float()[active] * scale,
+    )
     torch.testing.assert_close(stock_dequant, oracle.float(), atol=0.15, rtol=0.15)
     torch.testing.assert_close(candidate_dequant, oracle.float(), atol=0.15, rtol=0.15)
     stock_reference = sweep.comparison(stock_dequant, oracle, atol=0.15, rtol=0.15)
@@ -472,14 +526,18 @@ def validate_fixture(ua, fixture):
         _, bf16 = guarded(call["out"].shape, BF16)
         with steer(ua, False, spec, records):
             ua.unified_attention(**dict(call, out=bf16, output_scale=None))
+        bf16_active = bf16.float()[active].to(BF16)
+        active_rows = int(active.sum().item())
         quant, qscale = per_token_quant_hip(
-            bf16.reshape(spec.slots, -1), quant_dtype=FP8
+            bf16_active.reshape(active_rows, -1), quant_dtype=FP8
         )
-        dynamic = (quant.float() * qscale.reshape(spec.slots, -1)).reshape(bf16.shape)
-        baseline_quant_rms = relative(dynamic, bf16)["relative_rms"]
+        dynamic = (quant.float() * qscale.reshape(active_rows, -1)).reshape(
+            bf16_active.shape
+        )
+        baseline_quant_rms = relative(dynamic, bf16_active)["relative_rms"]
         calibration = {}
         for name, value in (("stock", stock_dequant), ("tdm", candidate_dequant)):
-            err = relative(value, bf16)
+            err = relative(value, bf16_active)
             assert (
                 err["relative_rms"] <= 0.05
                 and err["relative_rms"] <= 1.25 * baseline_quant_rms
@@ -496,7 +554,7 @@ def validate_fixture(ua, fixture):
             graph, retained = sweep.capture(lambda: ua.unified_attention(**call), 3)
         graph.replay()
         expected[name] = call["out"].clone()
-        exact(call["out"], stock if name == "stock" else candidate)
+        exact(call["out"], stock if name == "stock" else candidate, active)
         graphs[name] = (graph, retained)
     replay_rows = []
     for field in ("q", "k", "v"):
@@ -517,9 +575,9 @@ def validate_fixture(ua, fixture):
                 changed[name] = call["out"].clone()
                 with steer(ua, enabled, spec, records):
                     ua.unified_attention(**call)
-                exact(call["out"], changed[name])
-            diff = parity(changed["tdm"], changed["stock"])
-            visible = relative(changed["stock"], stock)["relative_rms"]
+                exact(call["out"], changed[name], active)
+            diff = parity(changed["tdm"], changed["stock"], active)
+            visible = relative(changed["stock"], stock, active)["relative_rms"]
             assert visible >= 0.02, (spec.name, field, visible)
             replay_rows.append(
                 dict(
@@ -537,7 +595,7 @@ def validate_fixture(ua, fixture):
                 target.copy_(saved)
         for name in ("stock", "tdm"):
             graphs[name][0].replay()
-            exact(call["out"], expected[name])
+            exact(call["out"], expected[name], active)
         prelaunch(fixture)
     if spec.edges:
         original_lengths = list(fixture["lengths"])
@@ -552,6 +610,7 @@ def validate_fixture(ua, fixture):
                 torch.tensor(lengths, dtype=call["seqused_k"].dtype, device="cuda")
             )
             fixture["lengths"] = lengths
+            active_now = active_mask(fixture)
             prelaunch(fixture)
             values = {}
             for name, enabled in (("stock", False), ("tdm", True)):
@@ -559,14 +618,14 @@ def validate_fixture(ua, fixture):
                 values[name] = call["out"].clone()
                 with steer(ua, enabled, spec, records):
                     ua.unified_attention(**call)
-                exact(call["out"], values[name])
-            diff = parity(values["tdm"], values["stock"])
+                exact(call["out"], values[name], active_now)
+            diff = parity(values["tdm"], values["stock"], active_now)
             replay_rows.append(
                 dict(field="length-" + label, stock_candidate=diff, fresh_exact=True)
             )
             if label == "restore":
                 for name in ("stock", "tdm"):
-                    exact(values[name], expected[name])
+                    exact(values[name], expected[name], active_now)
     prelaunch(fixture)
     assert sum(r["role"] == "stock" for r in records) == sum(
         r["role"] == "tdm" for r in records
@@ -741,7 +800,11 @@ def main():
                     for name in ("stock", "tdm")
                 }
                 for i in range(BANKS):
-                    parity(graphs["tdm"]["expected"][i], graphs["stock"]["expected"][i])
+                    parity(
+                        graphs["tdm"]["expected"][i],
+                        graphs["stock"]["expected"][i],
+                        active_mask(fixtures[i]),
+                    )
                 result["idle"].append(
                     dict(point=spec.name, format=fmt, phase="before", **idle_window(8))
                 )
@@ -752,7 +815,7 @@ def main():
                     selected = graphs[row["selected"]]
                     timing = measure(selected["graph"], args.phase_seconds)
                     for fixture, expected in zip(fixtures, selected["expected"]):
-                        exact(fixture["call"]["out"], expected)
+                        exact(fixture["call"]["out"], expected, active_mask(fixture))
                         prelaunch(fixture)
                     result["phases"].append(
                         dict(
