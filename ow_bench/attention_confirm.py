@@ -37,7 +37,7 @@ def choices(point):
             ]
         )
     else:
-        rows.append({"name": "split8", "producer": "2h", "segments": 8})
+        rows.append({"name": "split16", "producer": "2h", "segments": 16})
     rows.append(
         {
             "name": "reduce-h16-w2",
@@ -102,9 +102,9 @@ def measure(graph, calls, repeats, sample_seconds):
     return event_samples(graph, calls, repeats, inner)
 
 
-def assert_launch(point, row, observed):
+def assert_launch(stock_segments, row, observed):
     split = observed["triton:kv_split"]["NUM_SEGMENTS"]
-    assert split == row.get("segments", 4 if point == "tp2-32k" else 16), observed
+    assert split == row.get("segments", stock_segments), observed
     assert observed["triton:kv_split"]["TILE_SIZE"] == 64, observed
     assert "triton:attn_decode_2h" in observed, observed
     if "stages" in row:
@@ -129,11 +129,14 @@ def main():
     parser.add_argument("--graph-calls", type=int, default=32)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--sample-seconds", type=float, default=0.25)
+    parser.add_argument("--secondary-pad-slots", type=int, default=4)
     parser.add_argument("--json", type=Path)
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
     if min(args.rounds, args.graph_calls, args.repeats, args.sample_seconds) <= 0:
         parser.error("timing counts/durations must be positive")
+    if args.secondary_pad_slots not in (0, 4):
+        parser.error("secondary padding must be 0 (direct44) or 4 (serving48)")
     rows_by_point = {point: choices(point) for point in args.points}
     if args.list:
         print(
@@ -179,6 +182,7 @@ def main():
             )
         },
         expected_points=args.points,
+        secondary_pad_slots=args.secondary_pad_slots,
         expected_rows=rows_by_point,
         rounds=args.rounds,
         validations=[],
@@ -194,7 +198,9 @@ def main():
     with torch.no_grad():
         for point, rows in rows_by_point.items():
             batch, context = (168, 32768) if point == "tp2-32k" else (44, 131072)
-            kwargs, lengths = make_case(batch, context, e4m3_dtype)
+            pad = args.secondary_pad_slots if point == "tp2-128k" else 0
+            stock_segments = (8 if pad else 16) if point == "tp2-128k" else 4
+            kwargs, lengths = make_case(batch, context, e4m3_dtype, padded_slots=pad)
             ref = reference(kwargs, lengths, ref_paged_attn)
             stock = {"name": "stock", "producer": "default"}
             with steer(ua, stock, {}):
@@ -228,7 +234,7 @@ def main():
                             return local_kwargs["out"]
 
                         graph, buffers = capture(call_many, 3)
-                    assert_launch(point, row, observed)
+                    assert_launch(stock_segments, row, observed)
                     call_kwargs["out"].fill_(float("nan"))
                     graph.replay()
                     check(call_kwargs["out"], ref)

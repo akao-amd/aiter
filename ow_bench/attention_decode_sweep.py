@@ -91,7 +91,7 @@ def steer(ua, row, observed):
         yield
 
 
-def make_case(batch, context, fp8, *, edges=False, use_sinks=True, seed=1205):
+def make_case(batch, context, fp8, *, edges=False, use_sinks=True, seed=1205, padded_slots=0):
     device = torch.device("cuda", 0)
     torch.manual_seed(seed)
     page, heads, kv_heads, head_dim = 64, 32, 4, 64
@@ -111,9 +111,9 @@ def make_case(batch, context, fp8, *, edges=False, use_sinks=True, seed=1205):
     lengths = [context] * batch
     if edges:
         lengths = [context, 65, 64, 1, 129, 128, 7, min(context, 1024)][:batch]
-    slots = batch + 2 if edges else batch
+    slots = batch + 2 if edges else batch + padded_slots
     block_table = torch.arange(slots * pages, device=device, dtype=torch.int32).reshape(slots, pages)
-    if edges:
+    if slots > batch:
         block_table[batch:].zero_()
     # Permute each sequence's pages, leaving all addresses within its allocation.
     permutation = torch.randperm(pages, device=device)
