@@ -24,13 +24,14 @@ POINTS = {  # graph bs, intermediate per partition
     "tp1x2-128k": (24, 2880),
     "tp1-c168": (168, 2880),
 }
-TIMED_ARMS = ["fc1_tiles", "fc1_zero", "fc2_tiles", "fc2_wk", "all"]
+# "stock" = stock-as-B control (B launches the same kernels as A): measures middle-arm noise.
+TIMED_ARMS = ["stock", "fc1_tiles", "fc1_zero", "fc2_tiles", "fc2_wk", "all"]
 
 
 def parse_args():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--points", nargs="+", default=["tp2-128k", "tp1x2-32k", "tp1x2-128k"], choices=list(POINTS))
-    ap.add_argument("--arms", nargs="+", default=TIMED_ARMS, choices=TIMED_ARMS)
+    ap.add_argument("--arms", nargs="+", default=TIMED_ARMS[1:], choices=TIMED_ARMS)
     ap.add_argument("--patterns", nargs="+", default=["random", "skewed"])
     ap.add_argument("--check-patterns", nargs="+", default=["random", "skewed", "concentrated", "tied"])
     ap.add_argument("--pool", type=int, default=4)
@@ -52,7 +53,11 @@ def parse_args():
 
 def arms_for(point, arms):
     # TP2 FC2 has no tile override: fc2_tiles == stock there.
-    return [x for x in arms if not (x == "fc2_tiles" and POINTS[point][1] == 1440)]
+    return [x for x in arms if not (x == "fc2_tiles" and POINTS[point][1] == 1440)
+            and not (x != "stock" and point in T_NOT_GENERALISED)]
+
+
+T_NOT_GENERALISED = {"tp1x2-128k"}  # mirrors test_moe_a8w4_general.NOT_GENERALISED (r2)
 
 
 def work_proxy(hist, point, arm, ARMS, dims):
@@ -146,6 +151,7 @@ def main():
             with Patch("stock"):
                 stock[pt, pat] = [call(pt, "stock", case, b) for b in range(a.pool)]
         for arm in arms_for(pt, a.arms):
+            assert T.NOT_GENERALISED == T_NOT_GENERALISED
             want1, want2 = T.expected_features(pt, arm)
             with Patch(arm) as audit:
                 for pat in a.check_patterns:

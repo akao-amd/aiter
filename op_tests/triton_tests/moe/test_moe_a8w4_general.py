@@ -135,11 +135,18 @@ class Audit:
         return out
 
 
+# r2: no TP1 config keys for M <= 128 (tp1x2-128k: REQ_opus_24 FC2 arms LOSS, FC1 arms flip
+# sign), so the general flag must leave that point on stock kernels.
+NOT_GENERALISED = {"tp1x2-128k"}
+
+
 def expected_features(point, arm):
     """What each arm must launch (one FC1 and one FC2 record)."""
     batch, inter = POINTS[point]
     inter_g, _ = dims(inter)
     g1, g2, d1, d2 = ARMS[arm]
+    if point in NOT_GENERALISED:
+        g1 = g2 = False
     primary = point == "tp2-32k"
     paired = primary or g1
     fc1 = dict(
