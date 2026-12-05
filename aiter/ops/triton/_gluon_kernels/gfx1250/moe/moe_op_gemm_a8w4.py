@@ -1916,7 +1916,7 @@ def _moe_gemm_a8w4_decode(
             if PACKED_BF16_STORE:
                 gl.static_assert(not APPLY_SWIGLU and not HAS_MX_OUT and not EP_SCATTER)
                 gl.static_assert(Y.dtype.element_ty == gl.bfloat16)
-                gl.static_assert(stride_y_n == 1 and stride_y_m % 2 == 0)
+                # The public wrapper checks the runtime output strides.
                 gl.static_assert(OUT_BLOCK_N % 2 == 0)
                 packed = _pack_bf16x2(out)
                 PACKED_LAYOUT: gl.constexpr = packed.type.layout
