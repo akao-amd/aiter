@@ -252,14 +252,14 @@ def main():
                     ua.unified_attention(**kwargs)
                     correctness = check(kwargs["out"], ref)
                     baseline_diff = check(kwargs["out"], baseline_out)
-                    graph, buffers = capture(lambda: ua.unified_attention(**kwargs), args.warmup)
+                    graph, buffers = capture(lambda call_kwargs=kwargs: ua.unified_attention(**call_kwargs), args.warmup)
                     full = time_graph(graph, args.repeats, args.inner)
                     graph.replay()
                     check(kwargs["out"], ref)
                     del graph, buffers
                     if observed.get("triton:kv_split", {}).get("NUM_SEGMENTS", 1) > 1:
                         producer_graph, buffers = capture(
-                            lambda: ua.unified_attention(**kwargs, skip_reduce=True), args.warmup)
+                            lambda call_kwargs=kwargs: ua.unified_attention(**call_kwargs, skip_reduce=True), args.warmup)
                         producer = time_graph(producer_graph, args.repeats, args.inner)
                         del producer_graph, buffers
                     else:
