@@ -13,6 +13,74 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+class LaunchAudit:
+    """Check actual FC1 launch values before eager execution or graph capture."""
+
+    fields = {
+        "block_m": "BLOCK_M",
+        "block_n": "BLOCK_N",
+        "block_k": "BLOCK_K",
+        "num_buffers": "NUM_BUFFERS",
+        "num_warps": "num_warps",
+        "waves_per_eu": "waves_per_eu",
+        "row_tile_factor": "ROW_TILE_FACTOR",
+    }
+
+    def __init__(self, kernel, expected):
+        self.kernel = kernel
+        self.expected = {key: expected[key] for key in self.fields}
+        self.launches = 0
+        self.observed = []
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def checked(*args, **kwargs):
+            bound = dict(zip(self.kernel.arg_names, args))
+            bound.update(kwargs)
+            if bound["APPLY_SWIGLU"]:
+                actual = {key: bound[name] for key, name in self.fields.items()}
+                self.launches += 1
+                if actual not in self.observed:
+                    self.observed.append(actual)
+                assert bound["N"] == 3072 and bound["K"] == 2944
+                assert (
+                    actual == self.expected
+                ), f"FC1 launch mismatch: expected {self.expected}, got {actual}"
+            return launch(*args, **kwargs)
+
+        return checked
+
+    def summary(self):
+        assert self.launches > 0, "No audited FC1 launch occurred"
+        return dict(launches=self.launches, observed_configs=self.observed)
+
+
+def effective_config(config, paired):
+    """Resolve the tested c168 wrapper's paired-row config transformation."""
+    resolved = dict(config)
+    if paired:
+        tiles = resolved["up_row_tiles"]
+        resolved.update(
+            block_n=tiles["block_n"],
+            block_k=tiles["block_k"],
+            num_buffers=min(
+                tiles["num_buffers"], (2944 + tiles["block_k"] - 1) // tiles["block_k"]
+            ),
+            row_tile_factor=tiles["factor"],
+        )
+    else:
+        resolved["row_tile_factor"] = 1
+    resolved["block_m"] *= resolved["row_tile_factor"]
+    return resolved
+
+
+def bounded_reference(reference, scale):
+    """Model FP8 finite saturation in the independently computed FC1 output."""
+    bound = 448.0 * scale
+    return reference.clamp(-bound, bound)
+
+
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--block-n", nargs="+", type=int, default=[128, 256])
@@ -33,6 +101,7 @@ def parse_args():
     parser.add_argument("--timing-patterns", nargs="+", default=["random", "skewed"])
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--describe", action="store_true")
+    parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args()
     if args.batch < 1 or args.batch > 256:
         parser.error("--batch must be in [1, 256]")
@@ -110,6 +179,13 @@ def main():
     routing_mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
     routing_mod.is_tdm_avail = lambda: False
     stock_config = mod.get_kernel_config_gluon
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+
+    def save(record):
+        with args.output.open("a") as f:
+            f.write(json.dumps(record) + "\n")
+        print(json.dumps(record), flush=True)
+
     torch.backends.cuda.matmul.allow_tf32 = False
     weights = [make_weights(51 + idx) for idx in range(args.pool)]
     cases = {pattern: make_inputs(args.batch, pattern) for pattern in args.patterns}
@@ -142,17 +218,24 @@ def main():
         return intermediate
 
     mod._32K_MOE_UP_ROW_TILES = True
-    stock = {
-        pattern: [
-            [call(bank, case, full) for full in (False, True)]
-            for bank in range(args.pool)
-        ]
-        for pattern, case in cases.items()
-    }
+    baseline_config = stock_config(
+        args.batch * 4, 3072, 2944, next(iter(cases.values()))[2]
+    )
+    baseline_effective = effective_config(baseline_config, args.batch == 168)
+    kernel = mod._moe_gemm_a8w4_decode_gluon
+    audit = LaunchAudit(kernel, baseline_effective)
+    with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
+        stock = {
+            pattern: [
+                [call(bank, case, full) for full in (False, True)]
+                for bank in range(args.pool)
+            ]
+            for pattern, case in cases.items()
+        }
     reference = {}
     for pattern, case in cases.items():
         x, scale, rd, _ = case
-        reference[pattern] = mod.moe_gemm_torch(
+        raw_reference = mod.moe_gemm_torch(
             x.float() * scale,
             reference_weight,
             bias,
@@ -161,13 +244,47 @@ def main():
             alpha=1.702,
             limit=7.0,
         )
+        actual = stock[pattern][0][0].float() * scale
+        assert bool(torch.isfinite(raw_reference).all())
+        reference[pattern] = bounded_reference(raw_reference, scale)
+        raw_error = (actual - raw_reference).abs()
+        bounded_error = (actual - reference[pattern]).abs()
+        mismatch = bounded_error > 0.02 + 0.07 * reference[pattern].abs()
+        coordinates = torch.nonzero(raw_error > 0.02 + 0.07 * raw_reference.abs())[:8]
+        diagnostic = dict(
+            brief="v1",
+            kind="reference_check",
+            pattern=pattern,
+            baseline_config=baseline_config,
+            effective_config=baseline_effective,
+            launch_audit=audit.summary(),
+            saturation_bound=float(448 * scale),
+            saturated_elements=int((raw_reference.abs() > 448 * scale).sum().item()),
+            raw_mismatches=int(
+                (raw_error > 0.02 + 0.07 * raw_reference.abs()).sum().item()
+            ),
+            bounded_mismatches=int(mismatch.sum().item()),
+            examples=[
+                dict(
+                    index=idx.tolist(),
+                    stock=float(actual[tuple(idx)]),
+                    raw_reference=float(raw_reference[tuple(idx)]),
+                    bounded_reference=float(reference[pattern][tuple(idx)]),
+                )
+                for idx in coordinates
+            ],
+        )
+        save(diagnostic)
         torch.testing.assert_close(
-            stock[pattern][0][0].float() * scale,
+            actual,
             reference[pattern],
             rtol=0.07,
             atol=0.02,
+            msg=f"Stock FC1 reference gate: {pattern}; {diagnostic}",
         )
     del reference_weight
+    if args.reference_only:
+        return
 
     def bench(case, expected, full_moe):
         for bank in range(args.pool):
@@ -234,13 +351,6 @@ def main():
 
         return get_config
 
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-
-    def save(record):
-        with args.output.open("a") as f:
-            f.write(json.dumps(record) + "\n")
-        print(json.dumps(record), flush=True)
-
     common = dict(
         brief="v1",
         batch=args.batch,
@@ -248,9 +358,7 @@ def main():
         shape=[args.batch * 4, 3072, 2944],
         torch=torch.__version__,
         triton=triton.__version__,
-        baseline_config=stock_config(
-            args.batch * 4, 3072, 2944, next(iter(cases.values()))[2]
-        ),
+        baseline_config=baseline_config,
         routing={
             pattern: dict(
                 active_experts=int((case[2].expt_hist > 0).sum().item()),
@@ -260,15 +368,31 @@ def main():
             for pattern, case in cases.items()
         },
     )
-    save(dict(common, kind="baseline_before", timings=timings()))
+    audit = LaunchAudit(kernel, baseline_effective)
+    with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
+        baseline_timing = timings()
+    save(
+        dict(
+            common,
+            kind="baseline_before",
+            effective_config=baseline_effective,
+            launch_audit=audit.summary(),
+            timings=baseline_timing,
+        )
+    )
     for candidate in grid:
         record = dict(common, kind="candidate", candidate=candidate)
+        get_config = configured(candidate)
+        effective = effective_config(
+            get_config(args.batch * 4, 3072, 2944, next(iter(cases.values()))[2]),
+            candidate["row_tile_factor"] == 2,
+        )
+        record["effective_config"] = effective
+        audit = LaunchAudit(kernel, effective)
         try:
-            with patch.object(
-                mod, "get_kernel_config_gluon", configured(candidate)
-            ), patch.object(
+            with patch.object(mod, "get_kernel_config_gluon", get_config), patch.object(
                 mod, "_32K_MOE_UP_ROW_TILES", candidate["row_tile_factor"] == 2
-            ):
+            ), patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
                 for pattern, case in cases.items():
                     actual = call(0, case)
                     assert_exact(actual, stock[pattern][0][0])
@@ -280,10 +404,25 @@ def main():
                     )
                     assert_exact(call(0, case, True), stock[pattern][0][1])
                 record.update(status="pass", timings=timings())
+                record["launch_audit"] = audit.summary()
         except Exception as error:
             record.update(status="fail", error=str(error)[-4000:])
+            record["launch_audit"] = dict(
+                launches=audit.launches, observed_configs=audit.observed
+            )
         save(record)
-    save(dict(common, kind="baseline_after", timings=timings()))
+    audit = LaunchAudit(kernel, baseline_effective)
+    with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
+        baseline_timing = timings()
+    save(
+        dict(
+            common,
+            kind="baseline_after",
+            effective_config=baseline_effective,
+            launch_audit=audit.summary(),
+            timings=baseline_timing,
+        )
+    )
 
 
 if __name__ == "__main__":
