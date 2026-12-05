@@ -268,8 +268,16 @@ def validate_fixture(ua, fixture, selected):
     candidate = call["out"].clone()
     candidate_partials = snapshot_partials(fixture, partial_refs)
     partial_elements = []
-    for actual, expected_partial in zip(candidate_partials, stock_partials):
-        assert torch.equal(actual.view(torch.uint8), expected_partial.view(torch.uint8))
+    for label, actual, expected_partial in zip(
+        ("accumulator", "maximum", "expsum"), candidate_partials, stock_partials
+    ):
+        assert torch.equal(
+            actual.view(torch.uint8), expected_partial.view(torch.uint8)
+        ), (
+            selected,
+            label,
+            int((actual.view(torch.int32) != expected_partial.view(torch.int32)).sum()),
+        )
         assert bool(torch.isfinite(actual).all())
         partial_elements.append(actual.numel())
     print(

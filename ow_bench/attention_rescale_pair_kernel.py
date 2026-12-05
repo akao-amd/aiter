@@ -135,7 +135,9 @@ def kernel_unified_attention_rescale_pair(
             if needs_rescale:
                 alpha = tl.math.exp2(M - m_j)
                 acc = acc * alpha[:, None]
-                L = L * alpha + l_j
+                # Stock's fusion-enabled L update contracts to one FP32 FMA.
+                # Control flow prevents implicit contraction here; preserve it.
+                L = tl.fma(L, alpha, l_j)
             else:
                 L = L + l_j
         else:
