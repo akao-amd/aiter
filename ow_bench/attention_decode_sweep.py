@@ -17,6 +17,22 @@ import torch
 import triton
 
 
+def load_attention_reference():
+    """BRIEF.md v1: prepare legacy test imports in Triton-only processes."""
+    import aiter
+
+    if aiter.AITER_TRITON_ONLY:
+        # core adds jit/utils for shuffle's legacy bare build_targets import.
+        from aiter.jit import core as _jit_core  # noqa: F401
+        from aiter.utility import dtypes
+
+        # The shared MHA test helpers use the alias skipped by Triton-only init.
+        aiter.dtypes = dtypes
+    return importlib.import_module(
+        "op_tests.triton_tests.attention.test_unified_attention"
+    )
+
+
 def candidates(preset):
     rows = [{"name": "baseline", "producer": "default"}]
     if preset == "reduce":
@@ -219,7 +235,7 @@ def main():
     torch.cuda.set_device(0)
     ua = importlib.import_module("aiter.ops.triton.attention.unified_attention")
     from aiter.ops.triton.utils.types import e4m3_dtype
-    from op_tests.triton_tests.attention.test_unified_attention import ref_paged_attn
+    ref_paged_attn = load_attention_reference().ref_paged_attn
     if ua.DEVICE_ARCH != "gfx1250":
         raise RuntimeError(f"gfx1250 is required, found {ua.DEVICE_ARCH}")
     torch.backends.cuda.matmul.allow_tf32 = False
