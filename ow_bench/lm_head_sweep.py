@@ -122,7 +122,8 @@ def main():
         # 2. gluon a16w16, tuned table and explicit tiles
         def a16(cfg):
             def f(w):
-                _gemm_a16w16_native(h, w, None, torch.bfloat16, y, None if cfg is None else dict(cfg), None, False,
+                # the native entry takes the config serialized (json), as aiter's routed op passes it
+                _gemm_a16w16_native(h, w, None, torch.bfloat16, y, None if cfg is None else json.dumps(cfg), None, False,
                                     "bandwidth_bound", "gluon", False)
             return f
         cands = [None] + a16w16_cands(M)
