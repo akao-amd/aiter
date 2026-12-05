@@ -1245,6 +1245,19 @@ struct __align__(16) LamportPeers
     void* ptrs[kMaxNgpusAr];
 };
 
+// Poll back-off of the Lamport one-shot kernels (AR and AR + RMSNorm): after a poll that still sees a
+// sentinel, a wave sleeps g_lamport_poll_sleep x s_sleep 1 (~64 clocks each) before reloading. 0 (default)
+// = poll back to back, as before. Set once per process from AITER_LAMPORT_POLL_SLEEP at
+// init_lamport_ar_rms. Why: a rank that waits for a late peer otherwise re-issues system-scope 16B loads
+// in a tight loop; under the gfx1250 1600 W cap that energy is taken from the other kernels' clock.
+__device__ int g_lamport_poll_sleep = 0;
+
+DINLINE void lamport_poll_backoff(int n)
+{
+    for(int i = 0; i < n; ++i)
+        __builtin_amdgcn_s_sleep(1);
+}
+
 // one bit per half-word that is the 0xffff sentinel
 DINLINE uint32_t lamportSentinelMask(uint32_t w)
 {
@@ -1619,6 +1632,7 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     // uniform (SGPR), so this costs no extra address math per load
     pack scratch[PACKS][ngpus - 1];
     bool pending;
+    const int backoff = g_lamport_poll_sleep;
     do
     {
         // without the clobber the loads are hoisted out of the loop
@@ -1643,6 +1657,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
                 for(int j = 0; j < 4; ++j)
                     m |= lamportSentinelMask(scratch[k][i].i[j]);
         pending = m != 0;
+        if(pending && backoff > 0)
+            lamport_poll_backoff(backoff);
     } while(pending);
 
     // same steps as ar_rmsnorm_gfx1250
@@ -1910,6 +1926,7 @@ __global__ void __launch_bounds__(BLOCK, 1)
         const P* inbox = reinterpret_cast<const P*>(own) + (int64_t)round * ngpus * slot + tid;
         pack scratch[ngpus];
         bool pending;
+        const int backoff = g_lamport_poll_sleep;
         do
         {
             asm volatile("" ::: "memory");
@@ -1928,6 +1945,8 @@ __global__ void __launch_bounds__(BLOCK, 1)
                 m |= g == rank ? 0u : gm;
             }
             pending = m != 0;
+            if(pending && backoff > 0)
+                lamport_poll_backoff(backoff);
         } while(pending);
 
         float x[pack_size] = {};
@@ -3513,6 +3532,11 @@ public:
         // tx counters, then rx counters (see lamport_ar_rmsnorm_gfx1250 SPLIT)
         HIP_CALL(hipMalloc((void**)&state->d_round, sizeof(uint32_t) * 2 * (slot / kLamportWave)));
         HIP_CALL(hipMemset(state->d_round, 0, sizeof(uint32_t) * 2 * (slot / kLamportWave)));
+        {
+            const char* env      = std::getenv("AITER_LAMPORT_POLL_SLEEP");
+            const int poll_sleep = env ? std::max(0, std::atoi(env)) : 0;
+            HIP_CALL(hipMemcpyToSymbol(HIP_SYMBOL(g_lamport_poll_sleep), &poll_sleep, sizeof(int)));
+        }
         HIP_CALL(hipDeviceSynchronize());
         lamport_ = std::move(state);
     }
