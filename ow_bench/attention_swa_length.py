@@ -20,6 +20,7 @@ from ow_bench.attention_bench_utils import measure, schedule, storage_record
 from ow_bench.power_sample import PowerSampler
 
 FORMATS = ((False, 4), (True, 2), (True, 3), (True, 4), (True, 5))
+INPUT_STDS = (1.0, 0.0625)
 EDGE_LENGTHS = [0, 1, 7, 63, 64, 65, 126, 127, 128, 129, 255, 257, 2048, 2049]
 TIMING_NAMES = ("stock-control", "narrow")
 
@@ -48,10 +49,12 @@ def make_fixture(
     shift=4,
     length_dtype=torch.int64,
     sinks=True,
-    strided=False
+    strided=False,
+    input_std=1.0,
 ):
     """Keep all graph rows and every clamped prefetch mapping physically backed."""
     device = torch.device("cuda", 0)
+    assert input_std in INPUT_STDS
     torch.manual_seed(120518)
     pool_pages = 196608
     bases = torch.tensor(
@@ -68,7 +71,8 @@ def make_fixture(
             (pool_pages, 64, 4, 64), device=device, dtype=torch.float8_e4m3fn
         )
         values = (
-            torch.randn((slots * 4, 64, 4, 64), device=device, dtype=torch.float32) * 16
+            torch.randn((slots * 4, 64, 4, 64), device=device, dtype=torch.float32)
+            * input_std
         ).to(pool.dtype)
         pool.view(torch.uint8)[owned] = values.view(torch.uint8)
         caches[name] = pool
@@ -76,7 +80,11 @@ def make_fixture(
         (slots, 2 if strided else 1, 32, 64), device=device, dtype=torch.float8_e4m3fn
     )
     q = q_backing[:, 0]
-    q.copy_((torch.randn(q.shape, device=device, dtype=torch.float32) * 16).to(q.dtype))
+    q.copy_(
+        (torch.randn(q.shape, device=device, dtype=torch.float32) * input_std).to(
+            q.dtype
+        )
+    )
     out_backing = torch.empty(
         q_backing.shape, device=device, dtype=q.dtype if fp8out else torch.bfloat16
     )
@@ -86,7 +94,7 @@ def make_fixture(
         bases[:, None]
         + torch.arange(pages, device=device, dtype=torch.int32)[None, :] % 4
     )
-    scale = torch.tensor([1 / 16], device=device, dtype=torch.float32)
+    scale = torch.tensor([1.0], device=device, dtype=torch.float32)
     lengths = EDGE_LENGTHS[:] if edges else [maximum] * live
     assert len(lengths) == live
     call = dict(
@@ -106,7 +114,9 @@ def make_fixture(
         k_descale=scale,
         v_descale=scale,
         output_scale=scale * (2.0**-shift) if fp8out else None,
-        sinks=torch.randn((32,), device=device, dtype=torch.float32) if sinks else None,
+        sinks=(
+            torch.randn((32,), device=device, dtype=torch.bfloat16) if sinks else None
+        ),
         backend="gluon",
     )
     fixture = dict(
@@ -114,6 +124,7 @@ def make_fixture(
         owned=owned,
         bases=bases,
         live=live,
+        input_std=input_std,
         q_backing=q_backing,
         out_backing=out_backing,
     )
@@ -275,6 +286,81 @@ def reference(fixture):
     return torch.cat(rows)
 
 
+def output_reference(fixture, expected):
+    """Apply output saturation to the mathematical FP32 attention reference."""
+    call = fixture["call"]
+    scale = call["output_scale"]
+    if scale is None:
+        assert call["out"].dtype == torch.bfloat16
+        return expected, dict(output_saturation=False, clipped_elements=0, scale=None)
+    assert call["out"].dtype == torch.float8_e4m3fn
+    assert scale.numel() == 1 and bool(torch.isfinite(scale).all() & (scale > 0).all())
+    bound = torch.finfo(call["out"].dtype).max * scale
+    clipped = (expected.abs() > bound).sum().item()
+    return expected.clamp(-bound, bound), dict(
+        output_saturation=True,
+        clipped_elements=int(clipped),
+        scale=scale.item(),
+    )
+
+
+def stock_sink_diagnostic(ua, *, nonunit):
+    """Record the existing nonunit-sink deviation separately from served gates."""
+    fixture = make_fixture(48, 1, 1)
+    call, device = fixture["call"], fixture["call"]["q"].device
+    call["q"].zero_()
+    payload_shape = (48 * 4, 64, 4, 64)
+    for name, value in (("k", 0.0), ("v", 1.0)):
+        payload = torch.full(
+            payload_shape, value, device=device, dtype=call[name].dtype
+        )
+        call[name].view(torch.uint8)[fixture["owned"]] = payload.view(torch.uint8)
+    call["sinks"] = torch.ones((32,), device=device, dtype=torch.bfloat16)
+    if nonunit:
+        call["q_descale"] = call["k_descale"] = torch.tensor(
+            [1 / 16], device=device, dtype=torch.float32
+        )
+    prelaunch_guard(fixture)
+    stock, stock_audit = fresh(ua, fixture, "stock")
+    candidate, candidate_audit = fresh(ua, fixture, "narrow")
+    gate = parity(candidate, stock, active_mask(fixture))
+    expected = reference(fixture)
+    actual = stock.float()[active_mask(fixture)]
+    assert expected.shape == actual.shape == (1, 32, 64)
+    mathematical = 1 / (1 + math.exp(1))
+    torch.testing.assert_close(
+        expected, torch.full_like(expected, mathematical), atol=1e-6, rtol=1e-6
+    )
+    repo_close = bool(((actual - expected).abs() <= 0.15 + 0.15 * expected.abs()).all())
+    assert repo_close is (not nonunit), (
+        nonunit,
+        actual.min().item(),
+        actual.max().item(),
+    )
+    if nonunit:
+        assert actual.min().item() >= 0.499 and actual.max().item() <= 0.501
+    relative = (
+        actual - expected
+    ).square().mean().sqrt().item() / expected.square().mean().sqrt().item()
+    return dict(
+        diagnostic_only=True,
+        nomination_allowed=False,
+        nonunit=nonunit,
+        q_k_descale_product=1 / 256 if nonunit else 1.0,
+        mathematical_reference=mathematical,
+        stock_min=actual.min().item(),
+        stock_max=actual.max().item(),
+        relative_rms_vs_mathematical=relative,
+        mathematical_reference_repo_tolerance=repo_close,
+        known_stock_deviation=nonunit,
+        sinks_dtype=str(call["sinks"].dtype),
+        candidate_stock=gate,
+        stock_audit=stock_audit,
+        candidate_audit=candidate_audit,
+        status="pass",
+    )
+
+
 def fresh(ua, fixture, selected):
     out = torch.empty_strided(
         fixture["call"]["out"].shape,
@@ -291,6 +377,23 @@ def fresh(ua, fixture, selected):
 
 def flip(fixture, name):
     call = fixture["call"]
+    if fixture["input_std"] == 0.0625 and name in ("q", "k"):
+        # Tiny QK logits need a larger poison to make stale content visible.
+        saved = fixture.setdefault("content_saved", {})
+        raw = call[name].view(torch.uint8)
+        target = raw if name == "q" else raw[fixture["owned"]]
+        if name in saved:
+            replacement = saved.pop(name)
+        else:
+            saved[name] = target.clone()
+            value = target.view(call[name].dtype).float() * -256
+            assert bool(torch.isfinite(value).all() & (value.abs() <= 448).all())
+            replacement = value.to(call[name].dtype).view(torch.uint8)
+        if name == "q":
+            raw.copy_(replacement)
+        else:
+            raw[fixture["owned"]] = replacement
+        return
     if name == "q":
         call["q"].view(torch.uint8).bitwise_xor_(0x80)
     else:
@@ -302,18 +405,25 @@ def validate(ua, fixture, selected):
     prelaunch_guard(fixture)
     call, audits, outputs, graphs, buffers = fixture["call"], {}, {}, {}, {}
     active = active_mask(fixture)
+    unit_descales = {name: call[name + "_descale"].item() for name in ("q", "k", "v")}
+    assert unit_descales == dict(q=1.0, k=1.0, v=1.0)
     for arm in ("stock", selected):
         outputs[arm], audits[arm] = fresh(ua, fixture, arm)
     result = dict(
         eager=parity(outputs[selected], outputs["stock"], active), audits=audits
     )
-    expected = reference(fixture)
+    expected, reference_contract = output_reference(fixture, reference(fixture))
     for out in outputs.values():
         dequant = out.float()[active]
         if call["output_scale"] is not None:
             dequant = dequant * call["output_scale"]
         torch.testing.assert_close(dequant, expected, atol=0.15, rtol=0.15)
     result["fp32_reference_repo_tolerance"] = True
+    result["unit_descales"] = unit_descales
+    result["sinks_dtype"] = (
+        str(call["sinks"].dtype) if call["sinks"] is not None else None
+    )
+    result["reference_contract"] = reference_contract
     initial = {arm: out.clone() for arm, out in outputs.items()}
     result["capture_audits"] = {}
     for arm in ("stock", selected):
@@ -344,6 +454,11 @@ def validate(ua, fixture, selected):
             torch.cuda.synchronize()
             record = dict(
                 name=name,
+                mutation_kind=(
+                    "sign-and-amplify-256"
+                    if fixture["input_std"] == 0.0625 and name in ("q", "k")
+                    else "sign-bit"
+                ),
                 parity=parity(outputs[selected], outputs["stock"], active),
                 fresh={},
             )
@@ -439,6 +554,8 @@ def main():
         script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         gpu=os.environ["HIP_VISIBLE_DEVICES"],
         twin_busy=0,
+        fixture_contract="unit-qkv-descales-mathematical-sinks-output-saturation",
+        stock_sink_diagnostics=[],
         correctness=[],
         blocks=[],
         idle=[],
@@ -449,6 +566,14 @@ def main():
 
     save()
     with torch.no_grad(), PowerSampler(args.power_jsonl):
+        for nonunit in (False, True):
+            result["active_sink_diagnostic"] = dict(nonunit=nonunit)
+            save()
+            result["stock_sink_diagnostics"].append(
+                stock_sink_diagnostic(ua, nonunit=nonunit)
+            )
+            result.pop("active_sink_diagnostic")
+            save()
         for slots, live, maximum, edges in (
             (168, 14, 2049, True),
             (48, 14, 2049, True),
@@ -471,31 +596,36 @@ def main():
                         )
                         result["active_correctness_case"] = identity
                         save()
-                        fixture = make_fixture(
-                            slots,
-                            live,
-                            maximum,
-                            edges=edges,
-                            fp8out=fp8out,
-                            shift=shift,
-                            length_dtype=length_dtype,
-                            sinks=sinks,
-                            strided=edges,
-                        )
-                        try:
-                            record = validate(ua, fixture, "narrow")
-                        except Exception as error:
-                            result["failed_correctness_case"] = dict(
-                                **identity,
-                                error_type=type(error).__name__,
-                                error=str(error),
-                            )
+                        for input_std in INPUT_STDS:
+                            identity["input_std"] = input_std
+                            result["active_correctness_case"] = dict(identity)
                             save()
-                            raise
-                        result["correctness"].append(dict(**identity, **record))
-                        result.pop("active_correctness_case")
-                        save()
-                        del fixture
+                            fixture = make_fixture(
+                                slots,
+                                live,
+                                maximum,
+                                edges=edges,
+                                fp8out=fp8out,
+                                shift=shift,
+                                length_dtype=length_dtype,
+                                sinks=sinks,
+                                strided=edges,
+                                input_std=input_std,
+                            )
+                            try:
+                                record = validate(ua, fixture, "narrow")
+                            except Exception as error:
+                                result["failed_correctness_case"] = dict(
+                                    **identity,
+                                    error_type=type(error).__name__,
+                                    error=str(error),
+                                )
+                                save()
+                                raise
+                            result["correctness"].append(dict(**identity, **record))
+                            result.pop("active_correctness_case")
+                            save()
+                            del fixture
         for point, slots, live, maximum in (
             ("tp2-32k", 168, 168, 32768),
             ("tp2-128k", 48, 44, 131072),
@@ -559,7 +689,7 @@ def main():
             save()
             del controls, fixture
     assert (
-        len(result["correctness"]) == 80
+        len(result["correctness"]) == 160
         and len(result["blocks"]) == 24
         and len(result["idle"]) == 4
     )
@@ -567,7 +697,7 @@ def main():
     save()
     print(
         json.dumps(
-            dict(completed=True, correctness=80, blocks=24, nomination_allowed=False)
+            dict(completed=True, correctness=160, blocks=24, nomination_allowed=False)
         ),
         flush=True,
     )

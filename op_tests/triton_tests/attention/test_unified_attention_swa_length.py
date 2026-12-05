@@ -258,13 +258,33 @@ def test_public_wrapper_keeps_grid_buffers_and_scale(
 @pytest.mark.parametrize("slots", [48, 168])
 @pytest.mark.parametrize("fp8out", [False, True])
 @pytest.mark.parametrize("sinks", [False, True])
-def test_gpu_served_window_edges_and_replay(slots, fp8out, sinks):
+@pytest.mark.parametrize("input_std", [1.0, 0.0625])
+def test_gpu_served_window_edges_and_replay(slots, fp8out, sinks, input_std):
     from ow_bench.attention_swa_length import make_fixture, validate
 
     fixture = make_fixture(
-        slots, 14, 2049, edges=True, fp8out=fp8out, sinks=sinks, strided=True
+        slots,
+        14,
+        2049,
+        edges=True,
+        fp8out=fp8out,
+        sinks=sinks,
+        strided=True,
+        input_std=input_std,
     )
     record = validate(ua, fixture, "narrow")
     assert record["status"] == "pass" and record["restored_exact"]
     assert record["initial_capture_exact"] and record["eager"]["relative_rms"] == 0
     assert len(record["content_replays"]) == 3 and len(record["length_replays"]) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="controller GPU required")
+@pytest.mark.parametrize("nonunit", [False, True])
+def test_gpu_stock_sink_contract_diagnostic(nonunit):
+    from ow_bench.attention_swa_length import stock_sink_diagnostic
+
+    record = stock_sink_diagnostic(ua, nonunit=nonunit)
+    assert record["status"] == "pass" and record["diagnostic_only"]
+    assert record["known_stock_deviation"] is nonunit
+    assert record["mathematical_reference_repo_tolerance"] is (not nonunit)
+    assert record["candidate_stock"]["relative_rms"] == 0
