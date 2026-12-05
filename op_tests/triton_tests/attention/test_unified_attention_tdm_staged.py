@@ -270,7 +270,15 @@ def test_other_metadata_falls_back(gfx1250, kind):
     assert not ua.decode_2h_tdm_supported(p, 64, 2)
 
 
-@pytest.mark.parametrize("slots,maximum,split", [(168, 131136, 2), (48, 132160, 8)])
+@pytest.mark.parametrize(
+    "slots,maximum,split",
+    [
+        (168, 131136, 2),
+        (48, 132160, 8),
+        (168, 65, 2),
+        (48, 65, 2),
+    ],
+)
 @pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("fp8out", [False, True])
 def test_public_dispatch_and_scratch(gfx1250, slots, maximum, split, enabled, fp8out):
@@ -479,7 +487,8 @@ def test_gpu_nan_tail_transport_equivalence(field, length):
         steer,
     )
 
-    spec = Spec("nan-tail", 48, 1, length, length, 2048)
+    # Declared max65 keeps tile64 and the primary slot tier pins split2.
+    spec = Spec("nan-tail", 168, 1, length, 65, 2048)
     with torch.no_grad():
         fixture = make_fixture(spec)
         call, active, records = fixture["call"], active_mask(fixture), []
@@ -488,6 +497,7 @@ def test_gpu_nan_tail_transport_equivalence(field, length):
             with steer(ua, enabled, spec, records):
                 ua.unified_attention(**call)
             clean[name] = call["out"].clone()
+        assert [r["role"] for r in records] == ["stock", "reduce", "tdm", "reduce"]
         parity(clean["tdm"], clean["stock"], active)
         page = int(fixture["table_cpu"][0, length // 64])
         call[field][page, length % 64 :].fill_(float("nan"))
@@ -496,6 +506,7 @@ def test_gpu_nan_tail_transport_equivalence(field, length):
             with steer(ua, enabled, spec, records):
                 ua.unified_attention(**call)
             values[name] = call["out"].clone()
+        assert [r["role"] for r in records] == ["stock", "reduce", "tdm", "reduce"] * 2
         assert torch.equal(
             torch.isnan(values["tdm"].float()), torch.isnan(values["stock"].float())
         )
