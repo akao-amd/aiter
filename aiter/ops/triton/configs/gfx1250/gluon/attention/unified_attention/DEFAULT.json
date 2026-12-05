@@ -903,7 +903,27 @@
       "num_stages": 1,
       "waves_per_eu": 2,
       "K_WIDTH": 8,
-      "EARLY_V": false
+      "EARLY_V": false,
+      "K_LOAD_WIDTH": 8,
+      "V_LOAD_WIDTH": 8,
+      "LOAD_VARIANTS": {
+        "register-kv": {
+          "K_LOAD_WIDTH": 8,
+          "V_LOAD_WIDTH": 8
+        },
+        "k-wide": {
+          "K_LOAD_WIDTH": 16,
+          "V_LOAD_WIDTH": 8
+        },
+        "v-wide": {
+          "K_LOAD_WIDTH": 8,
+          "V_LOAD_WIDTH": 16
+        },
+        "kv-wide": {
+          "K_LOAD_WIDTH": 16,
+          "V_LOAD_WIDTH": 16
+        }
+      }
     }
   }
 }

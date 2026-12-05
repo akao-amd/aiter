@@ -1279,6 +1279,7 @@ def _unified_attention_decode_2h_register_kv(
     config = get_unified_attention_config(
         "attn_decode_2h_register_kv", params, backend="gluon"
     )
+    config.pop("LOAD_VARIANTS")
     kernel_unified_attention_decode_2h_register_kv[
         (2, min(params.num_seqs, params.num_tokens), NUM_SEGMENTS)
     ](

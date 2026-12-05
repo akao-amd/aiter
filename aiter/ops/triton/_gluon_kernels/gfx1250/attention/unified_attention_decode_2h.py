@@ -18,6 +18,8 @@ _decode_register_kv_repr = make_kernel_repr(
         "num_stages",
         "waves_per_eu",
         "K_WIDTH",
+        "K_LOAD_WIDTH",
+        "V_LOAD_WIDTH",
         "EARLY_V",
         "SHUFFLED",
         "USE_SINKS",
@@ -54,9 +56,14 @@ def kernel_unified_attention_decode_2h_register_kv(
     SHUFFLED: gl.constexpr,
     EARLY_V: gl.constexpr,
     K_WIDTH: gl.constexpr,
+    K_LOAD_WIDTH: gl.constexpr,
+    V_LOAD_WIDTH: gl.constexpr,
 ):
     gl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
     gl.static_assert(IS_Q_FP8)
+    gl.static_assert(K_WIDTH == 8)
+    gl.static_assert(K_LOAD_WIDTH == 8 or K_LOAD_WIDTH == 16)
+    gl.static_assert(V_LOAD_WIDTH == 8 or V_LOAD_WIDTH == 16)
     pair_idx = gl.program_id(0)
     seq_idx = gl.program_id(1)
     segm_idx = gl.program_id(2)
@@ -90,6 +97,8 @@ def kernel_unified_attention_decode_2h_register_kv(
     k_layout: gl.constexpr = gl.DotOperandLayout(1, qk_mma, K_WIDTH)
     p_layout: gl.constexpr = gl.DotOperandLayout(0, pv_mma, K_WIDTH)
     v_layout: gl.constexpr = gl.DotOperandLayout(1, pv_mma, K_WIDTH)
+    k_load_layout: gl.constexpr = gl.DotOperandLayout(1, qk_mma, K_LOAD_WIDTH)
+    v_load_layout: gl.constexpr = gl.DotOperandLayout(1, pv_mma, V_LOAD_WIDTH)
     q_load_layout: gl.constexpr = gl.BlockedLayout([1, 16], [4, 8], [1, 1], [1, 0])
     qm = gl.arange(0, 16, layout=gl.SliceLayout(1, q_load_layout))
     qd = gl.arange(0, 128, layout=gl.SliceLayout(0, q_load_layout))
@@ -123,10 +132,10 @@ def kernel_unified_attention_decode_2h_register_kv(
     if v_descale_ptr is not None:
         out_factor = gl.load(v_descale_ptr)
 
-    kd = gl.arange(0, 128, layout=gl.SliceLayout(1, k_layout))
-    kt = gl.arange(0, 64, layout=gl.SliceLayout(0, k_layout))
-    vt = gl.arange(0, 64, layout=gl.SliceLayout(1, v_layout))
-    vd = gl.arange(0, 128, layout=gl.SliceLayout(0, v_layout))
+    kd = gl.arange(0, 128, layout=gl.SliceLayout(1, k_load_layout))
+    kt = gl.arange(0, 64, layout=gl.SliceLayout(0, k_load_layout))
+    vt = gl.arange(0, 64, layout=gl.SliceLayout(1, v_load_layout))
+    vd = gl.arange(0, 128, layout=gl.SliceLayout(0, v_load_layout))
     if SHUFFLED:
         k_off_page = (
             pair_idx * 8192
@@ -155,6 +164,7 @@ def kernel_unified_attention_decode_2h_register_kv(
                 value_cache_ptr + page * stride_v_cache_0 + v_off_page,
                 cache_modifier=".cg",
             ).to(Q.dtype)
+        K = gl.convert_layout(K, k_layout)
         S = qk_scale * gl.amd.gfx1250.wmma(
             Q, K, gl.zeros([16, 64], dtype=gl.float32, layout=qk_mma)
         )
@@ -174,6 +184,7 @@ def kernel_unified_attention_decode_2h_register_kv(
                 value_cache_ptr + page * stride_v_cache_0 + v_off_page,
                 cache_modifier=".cg",
             ).to(Q.dtype)
+        V = gl.convert_layout(V, v_layout)
         P = gl.convert_layout(P.to(V.dtype), p_layout)
         acc = gl.amd.gfx1250.wmma(P, V, acc)
 
