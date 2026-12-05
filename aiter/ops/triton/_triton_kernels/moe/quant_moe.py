@@ -9,9 +9,12 @@ from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 
 @triton.jit
-def _compute_static_fp8_quant(tensor, scale):
+def _compute_static_fp8_quant(tensor, scale, RECIPROCAL_SCALE: tl.constexpr = False):
     tensor = tensor.to(tl.float32)
-    tensor = tensor / scale
+    if RECIPROCAL_SCALE:
+        tensor = tensor * (1 / scale)
+    else:
+        tensor = tensor / scale
     tensor = tensor.to(tl.float8e4nv)
     return tensor
 

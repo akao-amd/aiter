@@ -393,11 +393,17 @@ def moe_gemm_a8w4(
     # whoever owns the staging window sums them once every rank has delivered.
     # Mutually exclusive with y_out, which names a reduced output.
     ep_scatter: EpCombineScatter | None = None,
+    gather_quant_k: int | None = None,
 ):
     """
     Y[:, :] = 0.
     for e in num_experts:
         Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
+
+    gather_quant_k enables gfx1250 BM16 decode input gather and static FP8
+    quantization from BF16/FP16 rows. It names the padded K width. Source
+    columns beyond x.shape[-1] are zero. Requires preshuffled weights,
+    gather_indx and one scalar x_static_scale. The output type is out_dtype.
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
@@ -429,6 +435,18 @@ def moe_gemm_a8w4(
     if preshuffled:
         # preshuffle layout is (E, K_packed*16, N//16); w.shape[-1] = N//16
         N = w.shape[-1] * 16
+    gather_quant = gather_quant_k is not None
+    if gather_quant:
+        assert use_gluon and get_arch() == "gfx1250"
+        assert routing_data.block_m == 16 and preshuffled
+        assert gather_indx is not None and x_static_scale is not None
+        assert x_static_scale.numel() == 1 and x_static_scale.dtype == torch.float32
+        assert x.dtype in (torch.bfloat16, torch.float16) and x.stride(-1) == 1
+        assert x_scales is None and not out_mx_quant
+        assert isinstance(gather_quant_k, int) and gather_quant_k >= K
+        assert gather_quant_k % 128 == 0 and gather_quant_k <= w.shape[-2] // 8
+        assert unpadded_K is None and ep_scatter is None
+        K = gather_quant_k
     # Output buffer must be sized to the PADDED N: the kernel writes full
     # block_n columns per tile (grid_n * block_n cols total), which can exceed
     # unpadded_N when block_n doesn't divide it evenly → OOB on the y buffer.
@@ -446,6 +464,8 @@ def moe_gemm_a8w4(
         config = get_kernel_config_gluon(M, N, K, routing_data, out_mx_quant)
     else:
         config = get_kernel_config_triton(M, N, K, routing_data, swizzle_mx_scale)
+    if gather_quant:
+        assert config["persistent_iters"] <= 1 and config["split_k"] == 1
     # CDNA4 swizzle requires BLOCK_K % 256 == 0; some tuned small-K entries
     # pick BK<256 for utilization. Clamp only when swizzle is requested so
     # StridedLayout callers keep their tuned BK<256.
@@ -496,7 +516,7 @@ def moe_gemm_a8w4(
         and ep_scatter is None
         and gate_valid is None
         and not x_has_mx
-        and gather_indx is None
+        and (gather_indx is None or gather_quant)
         and x_static_scale is not None
         and quant_static_scale is not None
         and "up_row_tiles" in config
@@ -730,6 +750,8 @@ def moe_gemm_a8w4(
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
             ROW_TILE_FACTOR=row_tile_factor,
+            GATHER_STATIC_FP8=gather_quant,
+            X_COLS=x.shape[-1] if gather_quant else 0,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(

@@ -33,7 +33,8 @@ _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
 )
 
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(
-    "_moe_gemm_a8w4_decode", _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR"]
+    "_moe_gemm_a8w4_decode",
+    _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR", "GATHER_STATIC_FP8"],
 )
 
 # The persistent decode kernel has no EP_SCATTER epilogue (its writeback sits
@@ -966,6 +967,8 @@ def _moe_gemm_a8w4_decode(
     # Row extent of the combine window, so an out-of-range index is droppable.
     Y_ROWS=0,
     ROW_TILE_FACTOR: gl.constexpr = 1,
+    GATHER_STATIC_FP8: gl.constexpr = False,
+    X_COLS=0,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -984,6 +987,10 @@ def _moe_gemm_a8w4_decode(
         BLOCK_K % MX_PACK_DIVISOR == 0, "BLOCK_K must be a multiple of MX_PACK_DIVISOR"
     )
     x_type: gl.constexpr = X.dtype.element_ty
+    if GATHER_STATIC_FP8:
+        gl.static_assert(GatherIndx is not None and not is_x_microscaled)
+        gl.static_assert(X_static_scale is not None)
+        gl.static_assert(x_type == gl.bfloat16 or x_type == gl.float16)
     if is_x_microscaled:
         gl.static_assert(x_type == gl.float8e4nv, "mx_act_ptr must be float8e4nv")
         gl.static_assert(
@@ -1125,7 +1132,7 @@ def _moe_gemm_a8w4_decode(
     else:
         x_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             base=X,
-            shape=(num_tokens, K),
+            shape=(num_tokens, X_COLS if GATHER_STATIC_FP8 else K),
             strides=(stride_x_m, stride_x_k),
             block_shape=(BLOCK_M, BLOCK_K),
             layout=SHARED_LAYOUT_X,
@@ -1316,7 +1323,9 @@ def _moe_gemm_a8w4_decode(
             w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
         )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+            x_desc,
+            add_offsets=[0, BLOCK_K],
+            clamp_bounds=CLAMP_BOUNDS or GATHER_STATIC_FP8,
         )
         w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             w_scales_desc, add_offsets=[0, PACKED_MX_BLOCK], clamp_bounds=CLAMP_BOUNDS
@@ -1388,7 +1397,9 @@ def _moe_gemm_a8w4_decode(
             w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
         )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+            x_desc,
+            add_offsets=[0, BLOCK_K],
+            clamp_bounds=CLAMP_BOUNDS or GATHER_STATIC_FP8,
         )
         w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             w_scales_desc, add_offsets=[0, PACKED_MX_BLOCK], clamp_bounds=CLAMP_BOUNDS
@@ -1412,6 +1423,10 @@ def _moe_gemm_a8w4_decode(
         if is_x_microscaled and not X_SCALE_TDM and NUM_BUFFERS > 1:
             async_copy.wait_group(NUM_BUFFERS - 1)
         cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+        if GATHER_STATIC_FP8:
+            cur_x = _compute_static_fp8_quant(
+                cur_x, gl.load(X_static_scale), RECIPROCAL_SCALE=True
+            )
         w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
         if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
             w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
@@ -1489,7 +1504,9 @@ def _moe_gemm_a8w4_decode(
             w_desc, add_offsets=[0, PACKED_BLOCK_K_W], clamp_bounds=CLAMP_BOUNDS
         )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+            x_desc,
+            add_offsets=[0, BLOCK_K],
+            clamp_bounds=CLAMP_BOUNDS or GATHER_STATIC_FP8,
         )
         w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             w_scales_desc, add_offsets=[0, PACKED_MX_BLOCK], clamp_bounds=CLAMP_BOUNDS
@@ -1515,6 +1532,10 @@ def _moe_gemm_a8w4_decode(
         if is_x_microscaled and not X_SCALE_TDM and NUM_BUFFERS > 1:
             async_copy.wait_group(NUM_BUFFERS - 1)
         cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+        if GATHER_STATIC_FP8:
+            cur_x = _compute_static_fp8_quant(
+                cur_x, gl.load(X_static_scale), RECIPROCAL_SCALE=True
+            )
         w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
         if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
             w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
@@ -1586,6 +1607,10 @@ def _moe_gemm_a8w4_decode(
             async_copy.wait_group(NUM_BUFFERS - 2 - k_ep)
 
         cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+        if GATHER_STATIC_FP8:
+            cur_x = _compute_static_fp8_quant(
+                cur_x, gl.load(X_static_scale), RECIPROCAL_SCALE=True
+            )
         w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
         if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
             w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
