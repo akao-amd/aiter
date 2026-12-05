@@ -635,10 +635,12 @@ def test_unified_attn_decode_two_heads_gate(monkeypatch):
         "softcap": SimpleNamespace(**{**vars(params(bf16_q)), "softcap": 30.0}),
         "alibi": SimpleNamespace(**{**vars(params(bf16_q)), "use_alibi_slopes": True}),
         "qq_bias": SimpleNamespace(**{**vars(params(bf16_q)), "use_qq_bias": True}),
-        "output scale": SimpleNamespace(
-            **{**vars(params(bf16_q)), "output_scale": object()}
-        ),
     }
+    # An output scale (FP8 decode output) is taken: the producer writes FP32 split
+    # partials and the segment reduce applies output_scale and the FP8 clamp.
+    assert ua.decode_2h_supported(
+        SimpleNamespace(**{**vars(params(bf16_q)), "output_scale": object()}), 64, 4
+    )
     _steer_decode(monkeypatch, two_heads=True)
     for tile, segments in ((32, 4), (64, 1)):
         assert not ua.decode_2h_supported(params(bf16_q), tile, segments)
