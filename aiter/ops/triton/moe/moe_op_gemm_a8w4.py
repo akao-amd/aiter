@@ -40,6 +40,10 @@ _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
 
+_GPT_OSS_FC2_EXPLICIT_WEIGHT_BOUNDS = (
+    os.environ.get("AITER_GPT_OSS_FC2_EXPLICIT_WEIGHT_BOUNDS", "0") == "1"
+)
+
 
 def can_overflow_int32(tensor: torch.Tensor):
     max_int32 = (1 << 31) - 1
@@ -821,6 +825,9 @@ def moe_gemm_a8w4(
             ),
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
+            EXPLICIT_WEIGHT_K_BOUNDS=(
+                _GPT_OSS_FC2_EXPLICIT_WEIGHT_BOUNDS and weight_k_limit == 1440
+            ),
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(

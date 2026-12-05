@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "EXPLICIT_WEIGHT_K_BOUNDS",
     ],
 )
 
@@ -1039,9 +1040,13 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    EXPLICIT_WEIGHT_K_BOUNDS: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if EXPLICIT_WEIGHT_K_BOUNDS:
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and BLOCK_K == 256)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and NUM_BUFFERS == 2)
     if WEIGHT_K_LIMIT:
         gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)
@@ -1413,11 +1418,23 @@ def _moe_gemm_a8w4_decode(
                 async_copy.commit_group()
                 xs_ptrs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc,
-            add_offsets=[0, PACKED_BLOCK_K_W],
-            clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
-        )
+        if EXPLICIT_WEIGHT_K_BOUNDS:
+            next_w_width = gl.where(
+                write_idx + 1 == WEIGHT_K_LIMIT // BLOCK_K,
+                (WEIGHT_K_LIMIT % BLOCK_K) // W_K_DIVISOR * W_PRESHUFFLE_FACTOR,
+                PACKED_BLOCK_K_W,
+            )
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                set_bounds=[w_desc.shape[0], next_w_width],
+            )
+        else:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1487,11 +1504,23 @@ def _moe_gemm_a8w4_decode(
                     cur_x_scales = gl.amd.gfx1250.buffer_load(XMxScale, xs_offs)
                     xs_offs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc,
-            add_offsets=[0, PACKED_BLOCK_K_W],
-            clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
-        )
+        if EXPLICIT_WEIGHT_K_BOUNDS:
+            next_w_width = gl.where(
+                write_idx + 1 == WEIGHT_K_LIMIT // BLOCK_K,
+                (WEIGHT_K_LIMIT % BLOCK_K) // W_K_DIVISOR * W_PRESHUFFLE_FACTOR,
+                PACKED_BLOCK_K_W,
+            )
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                set_bounds=[w_desc.shape[0], next_w_width],
+            )
+        else:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1592,11 +1621,23 @@ def _moe_gemm_a8w4_decode(
                     cur_x_scales = gl.amd.gfx1250.buffer_load(XMxScale, xs_offs)
                     xs_offs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc,
-            add_offsets=[0, PACKED_BLOCK_K_W],
-            clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
-        )
+        if EXPLICIT_WEIGHT_K_BOUNDS:
+            next_w_width = gl.where(
+                write_idx + 1 == WEIGHT_K_LIMIT // BLOCK_K,
+                (WEIGHT_K_LIMIT % BLOCK_K) // W_K_DIVISOR * W_PRESHUFFLE_FACTOR,
+                PACKED_BLOCK_K_W,
+            )
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                set_bounds=[w_desc.shape[0], next_w_width],
+            )
+        else:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )

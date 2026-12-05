@@ -35,6 +35,7 @@ def parse_args():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--power-output", type=Path)
     parser.add_argument("--describe", action="store_true")
+    parser.add_argument("--fc2-explicit-weight-bounds", action="store_true")
     args = parser.parse_args()
     if min(args.pool, args.calls, args.rounds) < 1 or args.calls % args.pool:
         parser.error("Pool/calls/rounds must be positive; calls a multiple of pool")
@@ -46,6 +47,20 @@ def parse_args():
 
 
 def candidate_configs(args):
+    if args.fc2_explicit_weight_bounds:
+        return [
+            dict(
+                block_m=16,
+                block_n=256,
+                block_k=256,
+                num_buffers=2,
+                num_warps=4,
+                row_tile_factor=1,
+                weight_k_limit=1440,
+                explicit_weight_k_bounds=enabled,
+            )
+            for enabled in (False, True)
+        ]
     return [
         dict(
             block_m=16,
@@ -80,6 +95,11 @@ def work_proxy(hist, candidate):
 def main():
     args = parse_args()
     configs = candidate_configs(args)
+    candidate_set = (
+        "explicit_weight_bounds_B11zk"
+        if args.fc2_explicit_weight_bounds
+        else "zero_weight_K_B8"
+    )
     if not configs:
         raise ValueError("No selected candidate matches filters")
     if args.describe:
@@ -89,7 +109,7 @@ def main():
                     brief="v1 + Amendment 1",
                     batch=168,
                     candidates=configs,
-                    candidate_set="zero_weight_K_B8",
+                    candidate_set=candidate_set,
                     operation=args.operation,
                     phase_seconds=args.seconds,
                     exclusive="gpus: 1x",
@@ -105,7 +125,10 @@ def main():
     import triton
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
+    if args.fc2_explicit_weight_bounds:
+        from ow_bench.fc2_explicit_weight_bounds_audit import LaunchAudit
+    else:
+        from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
     from ow_bench.power_sample import PowerSampler
     from op_tests.triton_tests.moe.test_moe_a8w4_up_row_tiles import (
         assert_exact,
@@ -128,6 +151,8 @@ def main():
     rd = next(iter(cases.values()))[2]
     baseline = stock_config(672, 2880, 1536, rd)
     baseline_effective = dict(baseline, row_tile_factor=1, weight_k_limit=0)
+    if args.fc2_explicit_weight_bounds:
+        baseline_effective.update(weight_k_limit=1440, explicit_weight_k_bounds=False)
     assert tuple(
         baseline_effective[key]
         for key in ("block_m", "block_n", "block_k", "num_buffers", "num_warps")
@@ -160,12 +185,24 @@ def main():
     def configured(candidate=None):
         nonlocal padding_decl
         effective = dict(baseline_effective)
-        effective["weight_k_limit"] = candidate["weight_k_limit"] if candidate else 0
+        effective["weight_k_limit"] = (
+            candidate["weight_k_limit"]
+            if candidate
+            else baseline_effective["weight_k_limit"]
+        )
+        if args.fc2_explicit_weight_bounds:
+            effective["explicit_weight_k_bounds"] = (
+                candidate["explicit_weight_k_bounds"] if candidate else False
+            )
         audit = LaunchAudit(kernel, effective)
         previous_decl = padding_decl
         padding_decl = effective["weight_k_limit"] or None
         try:
-            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit):
+            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit), patch.object(
+                mod,
+                "_GPT_OSS_FC2_EXPLICIT_WEIGHT_BOUNDS",
+                effective.get("explicit_weight_k_bounds", False),
+            ):
                 yield effective, audit
         finally:
             padding_decl = previous_decl
@@ -288,7 +325,12 @@ def main():
         for round_id in range(args.rounds):
             rng.shuffle(schedule)
             for pattern, candidate in schedule:
-                name = f"r{round_id}_{pattern}_wk{candidate['weight_k_limit']}"
+                variant = (
+                    f"ew{int(candidate['explicit_weight_k_bounds'])}"
+                    if args.fc2_explicit_weight_bounds
+                    else f"wk{candidate['weight_k_limit']}"
+                )
+                name = f"r{round_id}_{pattern}_{variant}"
                 case, expected = cases[pattern], stock[pattern]
                 before = measure(case, expected, None, name + "_A1")
                 result = measure(case, expected, candidate, name + "_B")
@@ -302,7 +344,11 @@ def main():
                         round=round_id,
                         pattern=pattern,
                         candidate=candidate,
-                        candidate_set="zero_weight_K",
+                        candidate_set=(
+                            candidate_set
+                            if args.fc2_explicit_weight_bounds
+                            else "zero_weight_K"
+                        ),
                         work_proxy=work_proxy(histograms[pattern], candidate),
                         baseline_work_proxy=work_proxy(
                             histograms[pattern],
@@ -310,6 +356,7 @@ def main():
                                 block_n=baseline_effective["block_n"],
                                 block_k=baseline_effective["block_k"],
                                 row_tile_factor=baseline_effective["row_tile_factor"],
+                                weight_k_limit=baseline_effective["weight_k_limit"],
                             ),
                         ),
                         operation=args.operation,
