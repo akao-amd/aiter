@@ -229,15 +229,25 @@ def reference(kwargs, lengths, ref_paged_attn):
     return torch.cat(results)
 
 
-def check(actual, expected, *, atol=1.5e-2, rtol=1e-2):
+def check(actual, expected, *, atol=1.5e-2, rtol=1e-2, max_relative_rms=None):
     actual_f, expected_f = actual.float(), expected.float()
     difference = (actual_f - expected_f).abs()
     stats = {
+        "status": "pass",
+        "atol": atol,
+        "rtol": rtol,
         "max_abs": difference.max().item(),
         "rms": difference.square().mean().sqrt().item(),
         "exact_fraction": (actual == expected).float().mean().item(),
+        "relative_rms": (
+            difference.square().mean().sqrt()
+            / expected_f.square().mean().sqrt().clamp_min(1e-12)
+        ).item(),
     }
     torch.testing.assert_close(actual_f, expected_f, atol=atol, rtol=rtol)
+    if max_relative_rms is not None:
+        stats["max_relative_rms"] = max_relative_rms
+        assert stats["relative_rms"] <= max_relative_rms, stats
     return stats
 
 
@@ -353,6 +363,30 @@ def comparison(actual, expected, *, atol=1.5e-2, rtol=1e-2):
     return record
 
 
+def validate_edge_pages(kwargs, lengths):
+    """Reject unprovisioned live pages before correctness launches or replay."""
+    table = kwargs["block_table"]
+    published = kwargs["seqused_k"].tolist()
+    assert published == list(lengths) + [0] * (len(published) - len(lengths)), (
+        "edge length metadata mismatch",
+        published,
+        lengths,
+    )
+    assert len(lengths) == kwargs["q"].shape[0] == kwargs["out"].shape[0]
+    for sequence, length in enumerate(lengths):
+        page_count = triton.cdiv(length, kwargs["k"].shape[1])
+        assert 0 < page_count <= table.shape[1], (sequence, length, table.shape)
+        ids = table[sequence, :page_count].tolist()
+        for cache in ("k", "v"):
+            assert all(0 <= page < kwargs[cache].shape[0] for page in ids), (
+                "unprovisioned live KV page",
+                sequence,
+                length,
+                cache,
+                ids,
+            )
+
+
 def edge_phase(
     ua, row, kwargs, lengths, ref_paged_attn, phase, launch, replay_configs=None
 ):
@@ -369,6 +403,7 @@ def edge_phase(
         ),
         flush=True,
     )
+    validate_edge_pages(kwargs, lengths)
     stock = torch.empty_like(kwargs["out"])
     stock_configs, candidate_configs = {}, {}
     with steer(ua, {"name": "stock", "producer": "default"}, stock_configs):
@@ -376,6 +411,13 @@ def edge_phase(
     split = stock_configs.get(
         "triton:kv_split", stock_configs.get("gluon:kv_split", {})
     )
+    actual = stock_configs.get("harness:producer_launch", {}).get("unique_launches", [])
+    if actual:
+        assert len(actual) == 1, stock_configs
+        split = dict(
+            NUM_SEGMENTS=actual[0]["NUM_SEGMENTS_PER_SEQ"],
+            TILE_SIZE=actual[0]["TILE_SIZE"],
+        )
     matched = reference_fp8_p(
         kwargs, lengths, split.get("NUM_SEGMENTS", 1), split.get("TILE_SIZE", 64)
     )
@@ -392,10 +434,22 @@ def edge_phase(
                 "stock_atol",
                 1e-4 if row.get("tiled") and "segments" not in row else 1.5e-2,
             ),
+            rtol=row.get("stock_rtol", 1e-2),
         ),
         "candidate_vs_fp32": comparison(kwargs["out"], fp32, atol=0.15, rtol=0.15),
         "strict_fp32_diagnostic": comparison(stock, fp32),
     }
+    if row.get("candidate_fp8_p"):
+        audit = (replay_configs or candidate_configs)["harness:producer_launch"]
+        assert len(audit["unique_launches"]) == 1, audit
+        candidate_launch = audit["unique_launches"][0]
+        candidate_matched = reference_fp8_p(
+            kwargs,
+            lengths,
+            candidate_launch["NUM_SEGMENTS_PER_SEQ"],
+            candidate_launch["TILE_SIZE"],
+        )
+        gates["candidate_vs_fp8_p"] = comparison(kwargs["out"], candidate_matched)
     passed = all(
         gates[name]["status"] == "pass"
         for name in (
@@ -404,6 +458,10 @@ def edge_phase(
             "candidate_vs_stock",
             "candidate_vs_fp32",
         )
+    )
+    passed = (
+        passed
+        and gates.get("candidate_vs_fp8_p", {"status": "pass"})["status"] == "pass"
     )
     record = {
         "brief": "v1",
@@ -432,6 +490,7 @@ def graph_correctness(
     use_sinks=True,
     padded_slots=2,
     seq_lens_dtype=torch.int32,
+    prepare_replay=None,
 ):
     kwargs, lengths = make_case(
         8,
@@ -458,6 +517,8 @@ def graph_correctness(
         graph, buffers = capture(lambda: ua.unified_attention(**kwargs), 3)
     for length1, length2 in ((64, 65), (65, 64)):
         lengths[1], lengths[2] = length1, length2
+        if prepare_replay is not None:
+            prepare_replay(kwargs, lengths)
         kwargs["seqused_k"][1] = length1
         kwargs["seqused_k"][2] = length2
         kwargs["q"].view(torch.uint8).bitwise_xor_(0x80)
