@@ -39,6 +39,7 @@ _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") 
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
+_GPT_OSS_FC2_LONG_K_TILE = os.environ.get("AITER_GPT_OSS_FC2_LONG_K_TILE", "0") == "1"
 
 
 def _parse_moe_general(value):
@@ -739,6 +740,16 @@ def moe_gemm_a8w4(
         and quant_static_scale is None
     ):
         weight_k_limit = zero_padded_K
+    if (
+        _GPT_OSS_FC2_LONG_K_TILE
+        and weight_k_limit == 1440
+        and M == 672
+        and N == 2880
+        and K == 1536
+    ):
+        # Preserve the declared weight bound and use three K512 transfers.
+        config = dict(config)
+        config.update(block_k=512, num_buffers=1)
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:
