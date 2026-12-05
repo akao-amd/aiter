@@ -28,6 +28,13 @@ def parse_args():
     parser.add_argument("--calls", type=int, default=32)
     parser.add_argument("--seconds", type=float, default=8)
     parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument(
+        "--reference-fused-gather",
+        type=int,
+        choices=(1,),
+        default=1,
+        help="B12 serving reference uses fused gather/quant in both arms",
+    )
     parser.add_argument("--describe", action="store_true")
     args = parser.parse_args()
     assert args.modes == [0, 1] and args.patterns == [
@@ -55,6 +62,8 @@ def main():
                     phases=36,
                     phase_seconds=args.seconds,
                     exclusive="gpus: 1x",
+                    reference_fused_gather_quant=True,
+                    reference_kernel_gather=False,
                 )
             )
         )
@@ -139,6 +148,9 @@ def main():
             yield gemm_audit
 
     def save(row):
+        assert front._FUSED_GATHER_QUANT and not front._KERNEL_GATHER
+        row["reference_fused_gather_quant"] = bool(front._FUSED_GATHER_QUANT)
+        row["reference_kernel_gather"] = bool(front._KERNEL_GATHER)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("a") as stream:
             stream.write(json.dumps(row) + "\n")
@@ -159,7 +171,7 @@ def main():
     ), patch.object(
         front, "_ZERO_PAD_FC2_K", True
     ), patch.object(
-        front, "_FUSED_GATHER_QUANT", False
+        front, "_FUSED_GATHER_QUANT", bool(args.reference_fused_gather)
     ), patch.object(
         front, "_KERNEL_GATHER", False
     ):
@@ -261,6 +273,8 @@ def main():
                     calls_per_sample=8 * args.calls,
                     calls=count,
                     source_fp8_gather=mode,
+                    reference_fused_gather_quant=bool(front._FUSED_GATHER_QUANT),
+                    reference_kernel_gather=bool(front._KERNEL_GATHER),
                     gemm_audit=ga.summary(),
                 )
 
