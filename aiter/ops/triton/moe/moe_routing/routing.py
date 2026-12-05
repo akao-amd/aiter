@@ -333,6 +333,7 @@ def routing(
     num_expert_group: int | None = None,
     topk_group: int | None = None,
     expert_group: torch.Tensor | None = None,
+    source_quant=None,
 ):
     """Routing entry point. ``score_mode`` selects the path:
 
@@ -349,11 +350,21 @@ def routing(
     raw ``logits`` shape and the originally requested ``n_expts_act``.
 
     Returns ``(RoutingData, gather_indx, scatter_indx)``.
+
+    source_quant: Optional (BF16 source, FP32 scale, FP8 output) tuple.
+    Fills the supplied output on the primary gfx1250 shape.
+    The existing return value is unchanged.
     """
     num_tokens, n_expts_tot = logits.shape
 
     # block_m heuristic from the raw logits shape and the originally requested
     # n_expts_act.
+    if source_quant is not None:
+        assert score_mode is None and (not sm_first) and (bias is None)
+        assert not use_grouped_topk and (not _USE_HERD) and _GPT_OSS_FUSED_ROUTING
+        assert get_arch() == "gfx1250"
+        assert num_tokens == 168 and n_expts_tot == 128 and (n_expts_act == 4)
+
     m = num_tokens * n_expts_act
     tokens_per_expt = max(1, m // n_expts_tot)
     block_m = max(16, min(triton.next_power_of_2(tokens_per_expt), 128))
@@ -378,6 +389,7 @@ def routing(
             n_expts_act,
             apply_softmax=not sm_first,
             HIST_BLOCK_M=HIST_BLOCK_M,
+            **({"source_quant": source_quant} if source_quant is not None else {}),
         )
         if (
             _GPT_OSS_FUSED_ROUTING

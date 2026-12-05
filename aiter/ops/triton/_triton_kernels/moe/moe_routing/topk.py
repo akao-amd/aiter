@@ -178,6 +178,8 @@ _topk_repr = make_kernel_repr(
         "HAS_BIAS",
         "APPLY_RENORM",
         "WRITE_POP",
+        "SOURCE_FP8_QUANT",
+        "QUANT_BLOCK_N",
     ],
 )
 
@@ -214,6 +216,16 @@ def _topk(
     ROUTED_SCALING: tl.constexpr = 1.0,
     Pop=None,  # optional [n_expts_tot] int32 popularity (pre-zeroed)
     WRITE_POP: tl.constexpr = False,  # atomic-accumulate popularity here
+    QuantSource=None,
+    QuantScale=None,
+    QuantOut=None,
+    stride_quant_source=0,
+    stride_quant_out=0,
+    quant_rows=0,
+    quant_cols=0,
+    quant_width=0,
+    SOURCE_FP8_QUANT: tl.constexpr = False,
+    QUANT_BLOCK_N: tl.constexpr = 1,
 ):
     # Backward-compat sanity. APPLY_SOFTMAX = post-selection softmax over the
     # K selected logits (legacy behavior). It only makes sense when no
@@ -322,6 +334,30 @@ def _topk(
         r = tl.reduce_or(y2, axis=1)
         BitsPtrs = Bits + offs_m[:, None] * stride_rm + offs_r_n[None, :] * stride_rn
         tl.store(BitsPtrs, r, mask=mask_m)
+
+    if SOURCE_FP8_QUANT:
+        tl.static_assert(BLOCK_M == 1 and N_EXPTS_PAD == 128 and (N_EXPTS_ACT == 4))
+        tl.static_assert(
+            QuantSource is not None
+            and QuantScale is not None
+            and (QuantOut is not None)
+        )
+        tl.static_assert(QuantSource.dtype.element_ty == tl.bfloat16)
+        tl.static_assert(QuantOut.dtype.element_ty == tl.float8e4nv)
+        quant_row = pid.to(tl.int64)
+        quant_offsets = tl.arange(0, QUANT_BLOCK_N)
+        quant_x = tl.load(
+            QuantSource + quant_row * stride_quant_source + quant_offsets,
+            mask=(quant_row < quant_rows) & (quant_offsets < quant_cols),
+            other=0.0,
+        )
+        quant_scale = tl.load(QuantScale)
+        quant_values = quant_x * (1 / quant_scale)
+        tl.store(
+            QuantOut + quant_row * stride_quant_out + quant_offsets,
+            quant_values.to(QuantOut.dtype.element_ty),
+            mask=(quant_row < quant_rows) & (quant_offsets < quant_width),
+        )
 
 
 _hash_routing_repr = make_kernel_repr(

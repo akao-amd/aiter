@@ -176,6 +176,8 @@ def topk(
     renorm: bool = False,
     routed_scaling_factor: float = 1.0,
     pop_out=None,
+    *,
+    source_quant=None,
 ):
     # if `pop_out` (a pre-zeroed [n_expts_tot] int32 tensor) is given,
     # _topk atomic-accumulates per-expert popularity into it. Default (None) unchanged.
@@ -197,6 +199,10 @@ def topk(
 
     renorm: renormalize weights to sum=1 per row before multiplying by
     routed_scaling_factor.
+
+    source_quant: Optional (BF16 source, FP32 scale, FP8 output) tuple.
+    Fills the supplied output on the primary gfx1250 shape.
+    The existing return value is unchanged.
     """
     assert len(x.shape) == 2
     n_rows, n_cols = x.shape
@@ -225,6 +231,44 @@ def topk(
             "sqrtsoftplus",
             "sigmoid",
         ), "bias only supported with score_mode='sqrtsoftplus' or 'sigmoid'"
+    source_quant_kwargs = {}
+    if source_quant is not None:
+        assert x.stride(-1) == 1
+        from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+        assert get_arch() == "gfx1250"
+        assert isinstance(source_quant, tuple) and len(source_quant) == 3
+        quant_source, quant_scale, quant_out = source_quant
+        assert n_rows == 168 and n_cols == 128 and (k == 4)
+        assert x.dtype in (torch.float32, torch.bfloat16)
+        assert (
+            apply_softmax
+            and score_mode == "softmax"
+            and (not has_bias)
+            and (not renorm)
+        )
+        assert routed_scaling_factor == 1.0 and pop_out is None
+        assert (
+            quant_source.shape == (168, 2880) and quant_source.dtype == torch.bfloat16
+        )
+        assert quant_source.is_contiguous()
+        assert quant_scale.numel() == 1 and quant_scale.dtype == torch.float32
+        assert quant_out.shape == (168, 2944) and quant_out.dtype == torch.float8_e4m3fn
+        assert quant_out.is_contiguous()
+        assert quant_source.device == quant_scale.device == quant_out.device == x.device
+        source_quant_kwargs = dict(
+            QuantSource=quant_source,
+            QuantScale=quant_scale,
+            QuantOut=quant_out,
+            stride_quant_source=quant_source.stride(0),
+            stride_quant_out=quant_out.stride(0),
+            quant_rows=quant_source.shape[0],
+            quant_cols=quant_source.shape[1],
+            quant_width=quant_out.shape[1],
+            SOURCE_FP8_QUANT=True,
+            QUANT_BLOCK_N=triton.next_power_of_2(quant_out.shape[1]),
+        )
+
     dev = x.device
     # scratchpad tensors
     # NOTE: these are not returned
@@ -286,6 +330,7 @@ def topk(
         ROUTED_SCALING=routed_scaling_factor,
         Pop=pop_out,
         WRITE_POP=pop_out is not None,
+        **source_quant_kwargs,
     )
     bitmatrix_shape = [n_rows, n_cols_words * 32]
     bitmatrix = Bitmatrix(
