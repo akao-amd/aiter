@@ -10,9 +10,16 @@ external residual fold-in.
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
 
-@gluon.jit
+_reduce_grouped_repr = make_kernel_repr(
+    "reduce_grouped_gluon",
+    ["N", "NPAD", "B", "K", "NUM_WARPS", "HAS_EXT_RESIDUAL", "DIRECT_X_BUFFER"],
+)
+
+
+@gluon.jit(repr=_reduce_grouped_repr)
 def reduce_grouped_gluon(
     X,  # [B, M, N] (flattened to [B*M, N] in the descriptor)
     Out,  # [num_groups, N]
@@ -30,6 +37,7 @@ def reduce_grouped_gluon(
     K: gl.constexpr,
     NUM_WARPS: gl.constexpr,
     HAS_EXT_RESIDUAL: gl.constexpr,
+    DIRECT_X_BUFFER: gl.constexpr = False,
 ):
     group = gl.program_id(0)
 
@@ -38,27 +46,43 @@ def reduce_grouped_gluon(
     BLKN: gl.constexpr = gl.BlockedLayout([1, SIZE_N], [1, 32], [1, NUM_WARPS], [1, 0])
     SH: gl.constexpr = gl.SwizzledSharedLayout(1, 1, 1, order=[1, 0])
 
-    x_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
-        X, [B * M, N], [stride_xm, 1], [1, NPAD], SH
-    )
-    smem = gl.allocate_shared_memory(X.dtype.element_ty, [K * B, 1, NPAD], SH)
+    if DIRECT_X_BUFFER:
+        # Preserve the same i/b FP32 addition order while avoiding the
+        # K*B padded row buffers and their shared-memory round trips.
+        offs_xn = gl.arange(0, NPAD, layout=gl.SliceLayout(0, BLKN))
+        acc = gl.zeros([1, NPAD], dtype=gl.float32, layout=BLKN)
+        for i in gl.static_range(K):
+            idx_i = gl.load(InIndx + group * K + i)
+            for b in gl.static_range(B):
+                row = b * M + idx_i
+                x_ptr = X + row.to(gl.int64) * stride_xm
+                mask_x = (offs_xn[None, :] < N) & (row >= 0) & (row < B * M)
+                values = gl.amd.gfx1250.buffer_load(
+                    x_ptr, offs_xn[None, :], mask=mask_x, other=0
+                )
+                acc += values.to(gl.float32)
+    else:
+        x_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+            X, [B * M, N], [stride_xm, 1], [1, NPAD], SH
+        )
+        smem = gl.allocate_shared_memory(X.dtype.element_ty, [K * B, 1, NPAD], SH)
 
-    # issue all K*B row loads (overlapped), then reduce
-    buf = 0
-    for i in gl.static_range(K):
-        idx_i = gl.load(InIndx + group * K + i)
-        for b in gl.static_range(B):
-            row = b * M + idx_i
-            gl.amd.gfx1250.tdm.async_load(x_desc, [row, 0], smem.index(buf))
-            buf += 1
-    gl.amd.gfx1250.tdm.async_wait(0)
+        # issue all K*B row loads (overlapped), then reduce
+        buf = 0
+        for i in gl.static_range(K):
+            idx_i = gl.load(InIndx + group * K + i)
+            for b in gl.static_range(B):
+                row = b * M + idx_i
+                gl.amd.gfx1250.tdm.async_load(x_desc, [row, 0], smem.index(buf))
+                buf += 1
+        gl.amd.gfx1250.tdm.async_wait(0)
 
-    acc = gl.zeros([1, NPAD], dtype=gl.float32, layout=BLKN)
-    buf = 0
-    for i in gl.static_range(K):
-        for b in gl.static_range(B):
-            acc += smem.index(buf).load(BLKN).to(gl.float32)
-            buf += 1
+        acc = gl.zeros([1, NPAD], dtype=gl.float32, layout=BLKN)
+        buf = 0
+        for i in gl.static_range(K):
+            for b in gl.static_range(B):
+                acc += smem.index(buf).load(BLKN).to(gl.float32)
+                buf += 1
 
     offs_n = gl.arange(0, NPAD, layout=gl.SliceLayout(0, BLKN))
     o_offs = group * stride_om + offs_n[None, :] * stride_on

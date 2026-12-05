@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import os
 
 import torch
 import triton
@@ -19,6 +20,10 @@ try:
 except (ImportError, ModuleNotFoundError):
     _reduce_grouped_gluon = None
     _reduce_grouped_gluon_num_warps = None
+
+_GPT_OSS_COMBINE_DIRECT_INPUT = (
+    os.environ.get("AITER_GPT_OSS_COMBINE_DIRECT_INPUT", "0") == "1"
+)
 
 
 @dataclass(frozen=True)
@@ -210,6 +215,16 @@ def reduce_grouped(
                 f"out.shape {tuple(out.shape)}"
             )
         gluon_num_warps = _reduce_grouped_gluon_num_warps(npad)
+        direct_x_buffer = (
+            _GPT_OSS_COMBINE_DIRECT_INPUT
+            and B == 1
+            and M == 672
+            and N == 2880
+            and K == 4
+            and num_groups == 168
+            and x.dtype == torch.bfloat16
+            and out.dtype == torch.bfloat16
+        )
         _reduce_grouped_gluon[(num_groups,)](
             X=x,
             Out=out,
@@ -227,6 +242,7 @@ def reduce_grouped(
             K=K,
             NUM_WARPS=gluon_num_warps,
             HAS_EXT_RESIDUAL=has_ext_residual,
+            DIRECT_X_BUFFER=direct_x_buffer,
             num_warps=gluon_num_warps,
         )
         return out
