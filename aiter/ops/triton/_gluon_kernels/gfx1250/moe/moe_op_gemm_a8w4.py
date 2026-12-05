@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "FC2_STATIC_K",
     ],
 )
 
@@ -1039,9 +1040,21 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    FC2_STATIC_K: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if FC2_STATIC_K:
+        gl.static_assert(not APPLY_SWIGLU and not ZERO_PAD_N and ROW_TILE_FACTOR == 1)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and BLOCK_K == 256)
+        gl.static_assert(NUM_BUFFERS == 2 and num_warps == 4)
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and PRESHUFFLED and not CLAMP_BOUNDS)
+        gl.static_assert(not is_x_microscaled and GatherIndx is None)
+        gl.static_assert(not HAS_MX_OUT and not EP_SCATTER)
+        gl.static_assert(
+            X.dtype.element_ty == gl.float8e4nv and Y.dtype.element_ty == gl.bfloat16
+        )
+        K = 1536
     if WEIGHT_K_LIMIT:
         gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)
