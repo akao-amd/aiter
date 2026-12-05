@@ -27,6 +27,9 @@
     ],
     "attn_decode_2h": [
       "DT"
+    ],
+    "attn_decode_2h_twopage": [
+      "DT"
     ]
   },
   "attn_2d": {
@@ -309,6 +312,13 @@
         "NUM_SEQS": 168,
         "NUM_SEGMENTS": 2
       }
+    }
+  },
+  "attn_decode_2h_twopage": {
+    "any": {
+      "num_warps": 2,
+      "num_stages": 2,
+      "waves_per_eu": 2
     }
   }
 }

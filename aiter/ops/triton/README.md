@@ -208,6 +208,13 @@ runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
 row to gfx1250 Gluon FP8 queries with 32 query heads and 4 KV heads. The row
 matches metadata slots, including graph padding. It is off by default.
+
+The opt_weekend BRIEF.md v1 + Amendment1 experiment
+`AITER_UA_DECODE_TWOPAGE=1` combines two physical page-64 blocks in each
+128-token softmax tile. It is off by default and read at import. It needs
+gfx1250, FP8 Q/K/V, 32 query heads and 4 KV heads on the supported two-head
+decode path. Its `attn_decode_2h_twopage` row sets the launch values.
+The producer and merge share the 128-token tile. KV addresses stay int64.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 

@@ -90,7 +90,7 @@ def steer(ua, row, observed):
         if op == "kv_split" and "segments" in row:
             selected["NUM_SEGMENTS"] = row["segments"]
             selected["TILE_SIZE"] = 64
-        if op == "attn_decode_2h":
+        if op in ("attn_decode_2h", "attn_decode_2h_twopage"):
             for source, target in (
                 ("warps", "num_warps"),
                 ("stages", "num_stages"),
@@ -233,6 +233,9 @@ def check(actual, expected, *, atol=1.5e-2, rtol=1e-2):
     actual_f, expected_f = actual.float(), expected.float()
     difference = (actual_f - expected_f).abs()
     stats = {
+        "status": "pass",
+        "atol": atol,
+        "rtol": rtol,
         "max_abs": difference.max().item(),
         "rms": difference.square().mean().sqrt().item(),
         "exact_fraction": (actual == expected).float().mean().item(),
@@ -376,6 +379,13 @@ def edge_phase(
     split = stock_configs.get(
         "triton:kv_split", stock_configs.get("gluon:kv_split", {})
     )
+    actual = stock_configs.get("harness:producer_launch", {}).get("unique_launches", [])
+    if actual:
+        assert len(actual) == 1, stock_configs
+        split = dict(
+            NUM_SEGMENTS=actual[0]["NUM_SEGMENTS_PER_SEQ"],
+            TILE_SIZE=actual[0]["TILE_SIZE"],
+        )
     matched = reference_fp8_p(
         kwargs, lengths, split.get("NUM_SEGMENTS", 1), split.get("TILE_SIZE", 64)
     )
@@ -392,10 +402,16 @@ def edge_phase(
                 "stock_atol",
                 1e-4 if row.get("tiled") and "segments" not in row else 1.5e-2,
             ),
+            rtol=row.get("stock_rtol", 1e-2),
         ),
         "candidate_vs_fp32": comparison(kwargs["out"], fp32, atol=0.15, rtol=0.15),
         "strict_fp32_diagnostic": comparison(stock, fp32),
     }
+    if row.get("twopage"):
+        gates["candidate_vs_fp8_p"] = comparison(
+            kwargs["out"],
+            reference_fp8_p(kwargs, lengths, split["NUM_SEGMENTS"], tile=128),
+        )
     passed = all(
         gates[name]["status"] == "pass"
         for name in (
@@ -405,6 +421,8 @@ def edge_phase(
             "candidate_vs_fp32",
         )
     )
+    if "candidate_vs_fp8_p" in gates:
+        passed = passed and gates["candidate_vs_fp8_p"]["status"] == "pass"
     record = {
         "brief": "v1",
         "kind": "edge_check",

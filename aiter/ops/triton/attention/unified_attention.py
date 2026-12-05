@@ -759,6 +759,12 @@ def unified_attention(
             params, backend, split_decode, TILE_SIZE, NUM_SEGMENTS
         )
 
+        if split_decode is _unified_attention_decode_2h and _gfx1250_decode_twopage(
+            params, NUM_SEGMENTS
+        ):
+            # The producer and merge must use the same split tile geometry.
+            TILE_SIZE = 128
+
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
                 q.shape[0],
@@ -1161,12 +1167,24 @@ def _gfx1250_primary_decode_split(
     return num_segments
 
 
+def _gfx1250_decode_twopage(params: _UAParams, num_segments: int) -> bool:
+    """Enable two page-64 blocks per tile for the gfx1250 FP8 GQA-8 experiment."""
+    return (
+        _UA_DECODE_TWOPAGE
+        and DEVICE_ARCH == "gfx1250"
+        and params.q_dtype == e4m3_dtype
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and decode_2h_supported(params, 64, num_segments)
+        and has_unified_attention_config("attn_decode_2h_twopage", backend="triton")
+    )
+
+
 def _unified_attention_decode_2h(
     params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
 ):
-    # TILE_SIZE is 64 here (decode_2h_supported); the producers share one signature.
-    # Its own table: the attn_3d one-head entry's num_stages does not fit this producer.
-    config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    section = "attn_decode_2h_twopage" if TILE_SIZE == 128 else "attn_decode_2h"
+    config = get_unified_attention_config(section, params, backend="triton")
     kernel_unified_attention_decode_2h[
         (params.num_kv_heads // 2, params.num_seqs, NUM_SEGMENTS)
     ](
@@ -1194,6 +1212,7 @@ def _unified_attention_decode_2h(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
+        TILE_SIZE=TILE_SIZE,
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],
@@ -1210,6 +1229,7 @@ def _unified_attention_decode_2h(
 # AITER_UA_DECODE_2H=0 turns the two-KV-head producer off where a table enables it
 # (read at import, like AITER_UA2D_FUSED_EPILOGUE).
 _UA_DECODE_2H = os.environ.get("AITER_UA_DECODE_2H", "1") == "1"
+_UA_DECODE_TWOPAGE = os.environ.get("AITER_UA_DECODE_TWOPAGE", "0") == "1"
 _TRITON_SPLIT_DECODE_PRODUCERS = (
     (
         "attn_decode_2h",

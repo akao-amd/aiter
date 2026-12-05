@@ -1307,6 +1307,7 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "num_stages",
         "IS_Q_FP8",
         "USE_SINKS",
+        "TILE_SIZE",
     ],
 )
 
@@ -1337,6 +1338,7 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    TILE_SIZE: tl.constexpr = 64,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1346,7 +1348,8 @@ def kernel_unified_attention_decode_2h(
     partials as kernel_unified_attention with GRID_3D (split KV only), so the same reduce follows.
     """
     HD: tl.constexpr = 64
-    TILE: tl.constexpr = 64
+    TILE: tl.constexpr = TILE_SIZE
+    tl.static_assert(TILE == 64 or TILE == 128)
     # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)
     tl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
     pair_idx = tl.program_id(0)
@@ -1370,6 +1373,7 @@ def kernel_unified_attention_decode_2h(
         0, 2 * HD
     )  # both heads' dims, head-major: column c = (c // 64, c % 64)
     offs_t = tl.arange(0, TILE)
+    offs_p = tl.arange(0, 64)
     q_head = pair_idx * 16 + offs_m
 
     # block-diagonal Q [16, 128]: row m holds its query in its own KV head's 64 columns
@@ -1402,22 +1406,43 @@ def kernel_unified_attention_decode_2h(
     # in-page offsets of the two heads (adjacent in NHD: 128 contiguous bytes a token)
     kv_head0 = pair_idx * 2
     k_off_page = (
-        kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
+        kv_head0 * HD + offs_d2[:, None] + offs_p[None, :] * stride_k_cache_1
     )  # [128, 64]
     v_off_page = (
-        kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
+        kv_head0 * HD + offs_p[:, None] * stride_v_cache_1 + offs_d2[None, :]
     )  # [64, 128]
     block_table_offset = seq_idx * block_table_stride
 
     for j in range(segm_tile_start, tile_end):
-        page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
+        page = tl.load(block_tables_ptr + block_table_offset + j * (TILE // 64)).to(
+            tl.int64
+        )
         K = tl.load(
             key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
         ).to(Q.dtype)
         V = tl.load(
             value_cache_ptr + page * stride_v_cache_0 + v_off_page, cache_modifier=".cg"
         ).to(Q.dtype)
-        S = qk_scale * tl.dot(Q, K)  # [16, 64]
+        if TILE == 128:
+            # Two physical page-64 blocks share one online softmax update.
+            page1 = tl.load(
+                block_tables_ptr + block_table_offset + j * 2 + 1,
+                mask=j * TILE + 64 < seq_len,
+                # The first page is valid in every active split tile. Reuse it
+                # for an absent second page; the score mask removes that half.
+                other=page,
+            ).to(tl.int64)
+            K1 = tl.load(
+                key_cache_ptr + page1 * stride_k_cache_0 + k_off_page,
+                cache_modifier=".cg",
+            ).to(Q.dtype)
+            V1 = tl.load(
+                value_cache_ptr + page1 * stride_v_cache_0 + v_off_page,
+                cache_modifier=".cg",
+            ).to(Q.dtype)
+            K = tl.cat(K, K1, dim=1)
+            V = tl.cat(V, V1, dim=0)
+        S = qk_scale * tl.dot(Q, K)  # [16, TILE]
         if (j + 1) * TILE > seq_len:
             S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
         m_j = tl.maximum(M, tl.max(S, axis=1))
