@@ -16,6 +16,7 @@ class LaunchAudit:
         "row_tile_factor": "ROW_TILE_FACTOR",
         "sparse_row_wmma": "SPARSE_ROW_WMMA",
         "sparse_row_epilogue": "SPARSE_ROW_EPILOGUE",
+        "packed_epilogue_store": "PACKED_EPILOGUE_STORE",
     }
 
     def __init__(self, kernel, expected):
@@ -23,7 +24,7 @@ class LaunchAudit:
         self.expected = {
             key: (
                 expected.get(key, False)
-                if key.startswith("sparse_row_")
+                if key.startswith("sparse_row_") or key == "packed_epilogue_store"
                 else expected[key]
             )
             for key in self.fields
@@ -38,7 +39,14 @@ class LaunchAudit:
             bound = dict(zip(self.kernel.arg_names, args))
             bound.update(kwargs)
             if bound["APPLY_SWIGLU"]:
-                actual = {key: bound[name] for key, name in self.fields.items()}
+                actual = {
+                    key: (
+                        bound.get(name, False)
+                        if key == "packed_epilogue_store"
+                        else bound[name]
+                    )
+                    for key, name in self.fields.items()
+                }
                 self.launches += 1
                 if actual not in self.observed:
                     self.observed.append(actual)
