@@ -115,3 +115,73 @@ def test_sparse_fc1_rows_exact(
     ):
         assert_exact(a, b)
     graph.reset()
+
+
+def copy_routing_case(target, source):
+    """Replace consistent routing contents without changing captured pointers."""
+    for dst, src in (
+        (target[0], source[0]),
+        (target[1], source[1]),
+        (target[3], source[3]),
+    ):
+        assert dst.shape == src.shape and dst.dtype == src.dtype
+        dst.copy_(src)
+    dst_rd, src_rd = target[2], source[2]
+    for name in ("block_m", "n_expts_tot", "n_expts_act"):
+        assert getattr(dst_rd, name) == getattr(src_rd, name)
+    pairs = [(dst_rd, src_rd, name) for name in ("gate_scal", "expt_hist", "topk_ids")]
+    pairs += [
+        (dst_rd.expt_data, src_rd.expt_data, name)
+        for name in ("hist", "token_offs_raw", "token_offs_pad", "block_pid_map")
+    ]
+    for dst_obj, src_obj, name in pairs:
+        dst, src = getattr(dst_obj, name), getattr(src_obj, name)
+        if dst is None or src is None:
+            assert dst is None and src is None
+            continue
+        assert dst.shape == src.shape and dst.dtype == src.dtype
+        dst.copy_(src)
+
+
+@pytest.mark.parametrize("wmma,epilogue", [(True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("low,high", [(16, 17), (32, 33)])
+def test_sparse_fc1_histogram_graph_transition(
+    monkeypatch, weights, low, high, wmma, epilogue
+):
+    if get_arch() != "gfx1250":
+        pytest.skip("Sparse FC1 rows require gfx1250")
+    disable_tdm_gather(monkeypatch)
+    mod = importlib.import_module("aiter.ops.triton.moe.moe_op_gemm_a8w4")
+    monkeypatch.setattr(mod, "_32K_MOE_UP_ROW_TILES", True)
+    states = {count: boundary_inputs(count) for count in (low, high)}
+    case = boundary_inputs(low)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", wmma)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", epilogue)
+    warm_up = up(mod.moe_gemm_a8w4, case, weights)
+    down(mod.moe_gemm_a8w4, warm_up, case, weights, False)
+    down(mod.moe_gemm_a8w4, warm_up, case, weights, True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        graph_up = up(mod.moe_gemm_a8w4, case, weights)
+        graph_down = down(mod.moe_gemm_a8w4, graph_up, case, weights, False)
+        graph_final = down(mod.moe_gemm_a8w4, graph_up, case, weights, True)
+    # Both directions must use the same graph and current matching routing data.
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", False)
+    monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", False)
+    for count in (low, high, low, high, low):
+        copy_routing_case(case, states[count])
+        assert int(case[2].expt_data.hist[0]) == count
+        expected_up = up(mod.moe_gemm_a8w4, case, weights)
+        expected_down = down(mod.moe_gemm_a8w4, expected_up, case, weights, False)
+        expected_final = down(mod.moe_gemm_a8w4, expected_up, case, weights, True)
+        for output in (graph_up, graph_down, graph_final):
+            output.view(torch.uint8).fill_(0x7F)
+        graph.replay()
+        torch.cuda.synchronize()
+        for actual, expected in zip(
+            (graph_up, graph_down, graph_final),
+            (expected_up, expected_down, expected_final),
+        ):
+            assert_exact(actual, expected)
+    graph.reset()
