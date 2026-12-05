@@ -208,6 +208,12 @@ runs `kernel_unified_attention_decode_2h` when the arch's triton table has an
 `AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
 row to gfx1250 Gluon FP8 queries with 32 query heads and 4 KV heads. The row
 matches metadata slots, including graph padding. It is off by default.
+
+The opt_weekend BRIEF.md v1 + Amendment1 experiment
+`AITER_UA_SKIP_IDENTITY_RESCALE=1` skips accumulator multiplies when every
+online-softmax scale is exactly one. It is off by default and read at import.
+It applies to the gfx1250 two-head FP8 decode path with 32 query heads and
+4 KV heads. Tile sizes, split counts and the merge keep their configured values.
 `attn_3d` rows can also carry launch keys (`KV_HEAD_FIRST`, `HOIST_KV_ADDR`) that
 change the 3D launch but not the results.
 

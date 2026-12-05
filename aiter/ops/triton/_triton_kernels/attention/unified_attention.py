@@ -1307,6 +1307,7 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "num_stages",
         "IS_Q_FP8",
         "USE_SINKS",
+        "SKIP_IDENTITY_RESCALE",
     ],
 )
 
@@ -1337,6 +1338,7 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    SKIP_IDENTITY_RESCALE: tl.constexpr = False,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1425,7 +1427,11 @@ def kernel_unified_attention_decode_2h(
         P = tl.math.exp2(S - m_j[:, None])
         l_j = tl.sum(P, axis=1)
         alpha = tl.math.exp2(M - m_j)
-        acc = acc * alpha[:, None]
+        if SKIP_IDENTITY_RESCALE:
+            if tl.max((alpha != 1.0).to(tl.int32), axis=0) != 0:
+                acc = acc * alpha[:, None]
+        else:
+            acc = acc * alpha[:, None]
         L = L * alpha + l_j
         M = m_j
         acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
