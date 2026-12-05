@@ -33,7 +33,8 @@ _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
 )
 
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(
-    "_moe_gemm_a8w4_decode", _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR"]
+    "_moe_gemm_a8w4_decode",
+    _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR", "SPARSE_ROW_WMMA"],
 )
 
 # The persistent decode kernel has no EP_SCATTER epilogue (its writeback sits
@@ -894,6 +895,26 @@ def _moe_gemm_a8w4_decode_persistent(
         gl.amd.gfx1250.tdm.async_wait(0)
 
 
+@gluon.jit
+def _sparse_wmma_rows(x, w, scales, acc, second):
+    # Split the paired tile in registers; the upper half needs valid rows.
+    BN: gl.constexpr = acc.shape[1]
+    BK: gl.constexpr = x.shape[1]
+    parent: gl.constexpr = acc.type.layout
+    xlayout: gl.constexpr = gl.DotOperandLayout(0, parent, k_width=16)
+    x0, x1 = x.reshape(2, 16, BK).permute(1, 2, 0).split()
+    a0, a1 = acc.reshape(2, 16, BN).permute(1, 2, 0).split()
+    x0 = gl.convert_layout(x0, xlayout, assert_trivial=True)
+    x1 = gl.convert_layout(x1, xlayout, assert_trivial=True)
+    a0 = gl.convert_layout(a0, parent, assert_trivial=True)
+    a1 = gl.convert_layout(a1, parent, assert_trivial=True)
+    a0 = gl.amd.gfx1250.wmma_scaled(x0, 0, "e4m3", w, scales, "e2m1", a0)
+    if second:
+        a1 = gl.amd.gfx1250.wmma_scaled(x1, 0, "e4m3", w, scales, "e2m1", a1)
+    result = gl.join(a0, a1).permute(2, 0, 1).reshape(32, BN)
+    return gl.convert_layout(result, parent, assert_trivial=True)
+
+
 @gluon.jit(
     launch_metadata=matmul_launch_metadata,
     do_not_specialize=["num_tokens"],
@@ -966,9 +987,14 @@ def _moe_gemm_a8w4_decode(
     # Row extent of the combine window, so an out-of-range index is droppable.
     Y_ROWS=0,
     ROW_TILE_FACTOR: gl.constexpr = 1,
+    SPARSE_ROW_WMMA: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if SPARSE_ROW_WMMA:
+        gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
+        gl.static_assert(num_warps == 4 and APPLY_SWIGLU)
+        gl.static_assert(not is_x_microscaled and GatherIndx is None)
     MX_PACK_DIVISOR: gl.constexpr = 32
 
     if is_x_microscaled and X_SCALE_TDM:
@@ -1431,6 +1457,8 @@ def _moe_gemm_a8w4_decode(
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, cur_x_scales, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
+        elif SPARSE_ROW_WMMA:
+            acc = _sparse_wmma_rows(cur_x, cur_w, cur_w_scales, acc, M - off_x_m > 16)
         else:
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, 0, "e4m3", cur_w, cur_w_scales, "e2m1", acc
@@ -1536,6 +1564,8 @@ def _moe_gemm_a8w4_decode(
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, cur_x_scales, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
+        elif SPARSE_ROW_WMMA:
+            acc = _sparse_wmma_rows(cur_x, cur_w, cur_w_scales, acc, M - off_x_m > 16)
         else:
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, 0, "e4m3", cur_w, cur_w_scales, "e2m1", acc
@@ -1607,6 +1637,8 @@ def _moe_gemm_a8w4_decode(
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, cur_x_scales, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
+        elif SPARSE_ROW_WMMA:
+            acc = _sparse_wmma_rows(cur_x, cur_w, cur_w_scales, acc, M - off_x_m > 16)
         else:
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, 0, "e4m3", cur_w, cur_w_scales, "e2m1", acc
