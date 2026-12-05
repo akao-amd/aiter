@@ -3,10 +3,11 @@
 """gpt-oss TP2-32k decode attention writing FP8 directly (out=e4m3, output_scale=v_descale) for the FP8 o_proj,
 instead of bf16 + a standalone per-token quant kernel. opt_weekend ow_opus, BRIEF v1 + Amendment 1.
 
-Why the static scale is safe: decode attention output is a convex combination of V rows (softmax weights, and the
-gpt-oss sink only adds to the denominator), so |out| <= max|V| = max|v_fp8| x v_descale <= 448 x v_descale; with
-output_scale = v_descale the FP8 code is the weighted average of V's FP8 codes, inside e4m3's range by construction
-(the kernels also clamp to +-448). Precision: e4m3 relative step 2^-4 like the per-token path.
+Why a static scale is acceptable: in exact arithmetic the decode output is a convex combination of V rows (the
+gpt-oss sink only enlarges the denominator), so |out| / v_descale <= max |V FP8 code| <= 448. The kernel's PV uses
+FP8-rounded P while L sums unrounded P, so pre-clamp codes can exceed that bound by a few % (codexA: 462.2 for
+constant V code 448); the kernels clamp FP8 outputs to +-448, and the saturation checks below bound the clipping.
+e4m3: relative step 2^-4, minimum normal 2^-6, minimum subnormal 2^-9 (x v_descale).
 
 Checks at bs168 ctx32768 page64 fp8 Q/K/V, 32/4 heads, sinks, int64 seq_lens (serving metadata):
   full attention under codexA's split2 launch audit (decode_2h + reduce S=2), and SWA (window_size (127, 0));
