@@ -173,7 +173,7 @@ class LaunchAudit:
             if self.register:
                 assert (
                     kwargs["SHUFFLED"]
-                    and kwargs["K_WIDTH"] == 16
+                    and kwargs["K_WIDTH"] == 8
                     and not kwargs["EARLY_V"]
                 )
             record = dict(
@@ -186,6 +186,7 @@ class LaunchAudit:
                 num_stages=kwargs["num_stages"],
                 num_warps=kwargs["num_warps"],
                 waves_per_eu=kwargs["waves_per_eu"],
+                k_width=kwargs.get("K_WIDTH", 8),
             )
             self.observed.setdefault("producer", []).append(record)
             return launch(**kwargs)

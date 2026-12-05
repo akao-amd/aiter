@@ -902,7 +902,7 @@
       "num_warps": 1,
       "num_stages": 1,
       "waves_per_eu": 2,
-      "K_WIDTH": 16,
+      "K_WIDTH": 8,
       "EARLY_V": false
     }
   }

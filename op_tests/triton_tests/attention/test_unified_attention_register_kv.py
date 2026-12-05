@@ -182,6 +182,8 @@ def test_public_dispatch_keeps_stock_split_and_scratch(
     assert args["segm_output_ptr"].shape == (live, 32, split, 64)
     assert args["segm_output_ptr"].dtype == torch.float32
     assert args["num_stages"] == (1 if register else 3)
+    if register:
+        assert args["K_WIDTH"] == 8 and not args["EARLY_V"]
     assert reductions[0][-2:] == (split, 64)
     assert reductions[0][0].shuffled_kv_cache == register
 
