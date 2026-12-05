@@ -64,7 +64,7 @@ def choose(p, *, backend="gluon", producer=None, tile=64, segments=4):
     )
 
 
-def metadata_case(slots, live, capacity):
+def metadata_case(slots, live, capacity, seq_lens_dtype=torch.int32):
     def tensor(shape, dtype):
         return torch.empty(shape, dtype=dtype, device="meta")
 
@@ -77,7 +77,7 @@ def metadata_case(slots, live, capacity):
         out=tensor(q.shape, torch.bfloat16),
         cu_seqlens_q=tensor((slots + 1,), torch.int32),
         max_seqlen_q=1,
-        seqused_k=tensor((slots,), torch.int32),
+        seqused_k=tensor((slots,), seq_lens_dtype),
         max_seqlen_k=capacity,
         softmax_scale=0.125,
         causal=True,
@@ -201,8 +201,9 @@ def test_public_wrapper_scratch_and_merge(monkeypatch, slots, live, capacity, en
 
 @pytest.mark.parametrize("slots,live,capacity", [(168, 168, 32768), (48, 44, 131072)])
 @pytest.mark.parametrize("use_sinks", [True, False])
+@pytest.mark.parametrize("seq_lens_dtype", [torch.int64, torch.int32])
 def test_real_preflight_replay_stock_scope(
-    monkeypatch, slots, live, capacity, use_sinks
+    monkeypatch, slots, live, capacity, use_sinks, seq_lens_dtype
 ):
     """Exercise benchmark audit scopes without GPU execution or numerical claims."""
     from ow_bench import attention_primary_split as preflight
@@ -223,7 +224,7 @@ def test_real_preflight_replay_stock_scope(
     kernel = NoGpuKernel()
     monkeypatch.setattr(ua, "kernel_unified_attention_decode_2h", kernel)
     monkeypatch.setattr(ua, "_reduce_segments_gfx1250", lambda *args, **kwargs: None)
-    kwargs = metadata_case(slots, live, capacity)
+    kwargs = metadata_case(slots, live, capacity, seq_lens_dtype)
     kwargs["sinks"] = (
         torch.empty((32,), dtype=torch.float32, device="meta") if use_sinks else None
     )
@@ -239,7 +240,13 @@ def test_real_preflight_replay_stock_scope(
 
     monkeypatch.setattr(preflight.sweep, "capture", capture)
     records = preflight.validate_real(
-        ua, slots=slots, live=live, context=capacity, use_sinks=use_sinks, ref=None
+        ua,
+        slots=slots,
+        live=live,
+        context=capacity,
+        use_sinks=use_sinks,
+        ref=None,
+        seq_lens_dtype=seq_lens_dtype,
     )
     assert len(records) == 2
     stock = preflight.expected_split(slots, False)
