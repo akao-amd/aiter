@@ -81,7 +81,7 @@ def gemm_a8w8(
     ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
 
     if backend == "gluon" and get_arch() in ("gfx1250", "gfx1250-strict"):
-        assert not skip_reduce, "gfx1250 gluon gemm_a8w8 has no split-K"
+        assert not skip_reduce, "gfx1250 gluon gemm_a8w8 reduces split-K in-kernel (config SPLIT_K)"
         return _gemm_a8w8_gluon_gfx1250(
             x, w.T, x_scale, w_scale, bias, dtype, y, config
         )
@@ -220,6 +220,30 @@ def gemm_a8w8(
     return y
 
 
+# Split-K scratch per device: FP32 partials and per-tile arrival counters. Counters start at 0 and the kernel
+# resets each one it uses, so one zero-fill at allocation suffices (CUDA-graph safe). Buffers only grow; every
+# buffer ever handed out stays referenced, since captured graphs keep pointing at it. Calls on one stream may
+# share them (kernels on a stream do not overlap).
+_SPLITK_MIN_WS_ELEMS = 8 * 1024 * 1024  # 32 MB fp32
+_SPLITK_MIN_COUNTERS = 16384
+_splitk_scratch: dict = {}
+
+
+def _splitk_workspace(device, ws_elems: int, num_tiles: int):
+    key = (device.type, device.index)
+    cur = _splitk_scratch.get(key)
+    if cur is None or cur["ws"].numel() < ws_elems or cur["cnt"].numel() < num_tiles:
+        ws_n = max(ws_elems, _SPLITK_MIN_WS_ELEMS, 0 if cur is None else cur["ws"].numel())
+        cnt_n = max(num_tiles, _SPLITK_MIN_COUNTERS, 0 if cur is None else cur["cnt"].numel())
+        new = dict(
+            ws=torch.empty(ws_n, dtype=torch.float32, device=device),
+            cnt=torch.zeros(cnt_n, dtype=torch.int32, device=device),
+            old=[] if cur is None else cur["old"] + [cur["ws"], cur["cnt"]],
+        )
+        _splitk_scratch[key] = cur = new
+    return cur["ws"], cur["cnt"]
+
+
 def _gemm_a8w8_gluon_gfx1250(
     x: torch.Tensor,
     w: torch.Tensor,
@@ -236,6 +260,7 @@ def _gemm_a8w8_gluon_gfx1250(
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8 import (
         WMMA_K_FP8,
         _gemm_a8w8_gfx1250_bandwidth_bound_kernel,
+        _gemm_a8w8_gfx1250_splitk_kernel,
     )
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
         create_shared_layouts,
@@ -272,6 +297,46 @@ def _gemm_a8w8_gluon_gfx1250(
     # TN: x [M, K] and w [N, K] are both K-contiguous; 8-bit elements size the TDM pad interval.
     shared_a, shared_b = create_shared_layouts(block_m, block_n, block_k, "TN", 8)
     _LOGGER.info("GEMM_A8W8 [gluon/gfx1250]: x=%s w=%s", tuple(x.shape), tuple(w.shape))
+    split_k = int(config.get("SPLIT_K", 1))
+    if split_k > 1:
+        # K_SPLIT: a whole number of K tiles per split; trailing splits may be fewer than requested.
+        k_split = triton.cdiv(triton.cdiv(K, block_k), split_k) * block_k
+        split_k = triton.cdiv(K, k_split)
+    if split_k > 1:
+        assert block_n >= 32, "split-K needs BLOCK_N >= 32 (128-byte fp32 partial rows per tile)"
+        num_tiles = triton.cdiv(M, block_m) * triton.cdiv(N, block_n)
+        ws, cnt = _splitk_workspace(x.device, split_k * M * N, num_tiles)
+        _gemm_a8w8_gfx1250_splitk_kernel[(num_tiles, split_k)](
+            x,
+            w,
+            y,
+            ws,
+            cnt,
+            x_scale,
+            w_scale,
+            bias,
+            M,
+            N,
+            K,
+            x.stride(0),
+            w.stride(0),
+            y.stride(0),
+            k_split,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            NUM_BUFFERS=max(1, min(num_buffers, k_split // block_k)),
+            SPLIT_K=split_k,
+            SHARED_LAYOUT_A=shared_a,
+            SHARED_LAYOUT_B=shared_b,
+            WMMA_LAYOUT=wmma_layout,
+            OPERAND_LAYOUT_A=operand_a,
+            OPERAND_LAYOUT_B=operand_b,
+            ADD_BIAS=bias is not None,
+            num_warps=config["num_warps"],
+            waves_per_eu=config["waves_per_eu"],
+        )
+        return y
     grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
     _gemm_a8w8_gfx1250_bandwidth_bound_kernel[grid](
         x,
