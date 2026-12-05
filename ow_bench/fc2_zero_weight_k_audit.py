@@ -20,6 +20,7 @@ class LaunchAudit:
     def __init__(self, kernel, expected):
         self.kernel = kernel
         self.expected = {key: expected[key] for key in self.fields}
+        self.weight_tdm_permute = expected.get("weight_tdm_permute")
         self.fc1_launches = self.fc2_launches = 0
         self.observed = []
 
@@ -42,6 +43,12 @@ class LaunchAudit:
             assert bound["num_tokens"] == 672
             assert grid == (bound["grid_m"] * bound["grid_n"],)
             actual = {key: bound[name] for key, name in self.fields.items()} | features
+            if self.weight_tdm_permute is not None:
+                assert type(bound["WEIGHT_TDM_PERMUTE"]) is bool
+                actual["weight_tdm_permute"] = bound["WEIGHT_TDM_PERMUTE"]
+                assert actual["weight_tdm_permute"] == bool(
+                    self.weight_tdm_permute and not bound["APPLY_SWIGLU"]
+                )
             actual.update(
                 role="fc1" if bound["APPLY_SWIGLU"] else "fc2",
                 N=bound["N"],

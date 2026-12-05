@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # opt_weekend BRIEF.md v1 + Amendment1
-"""Check the measured FC2 row against B8 with sparse/zero-tail FC1 retained."""
+"""Check FC2 weight TDM permutation against B12 with sparse/zero-tail FC1 retained."""
 
 import importlib
 from functools import partial
@@ -30,8 +30,8 @@ def weights(request):
     return make_weights(request.param)
 
 
-@pytest.fixture
-def wrapper(monkeypatch):
+@pytest.fixture(params=["weight_bound", "weight_tdm_permute"])
+def wrapper(monkeypatch, request):
     if get_arch() != "gfx1250":
         pytest.skip("FC2 zero-weight K measurement requires gfx1250")
     disable_tdm_gather(monkeypatch)
@@ -39,8 +39,13 @@ def wrapper(monkeypatch):
     monkeypatch.setattr(mod, "_32K_MOE_UP_ROW_TILES", True)
     monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_WMMA", True)
     monkeypatch.setattr(mod, "_GPT_OSS_SPARSE_FC1_EPILOGUE", True)
+    monkeypatch.setattr(mod, "_MOE_GENERAL_FC1", False)
+    monkeypatch.setattr(mod, "_MOE_GENERAL_FC2", False)
+    monkeypatch.setattr(mod, "_GPT_OSS_FC2_WEIGHT_TDM_PERMUTE", False)
     kernel = mod._moe_gemm_a8w4_decode_gluon
-    state = dict(fc1=0, fc2=0, candidate=0, expected=False)
+    state = dict(
+        fc1=0, fc2=0, candidate=0, expected=False, declared=True, mode=request.param
+    )
 
     class KernelAudit:
         def __getitem__(self, grid):
@@ -52,22 +57,40 @@ def wrapper(monkeypatch):
                 if bound["APPLY_SWIGLU"]:
                     assert bound["ZERO_PAD_N"] == (bound["num_tokens"] == 672)
                     assert bound["WEIGHT_K_LIMIT"] == 0
+                    assert bound["WEIGHT_TDM_PERMUTE"] is False
                     state["fc1"] += 1
                 else:
                     enabled = state["expected"] and bound["num_tokens"] == 672
-                    assert bound["WEIGHT_K_LIMIT"] == (1440 if enabled else 0)
-                    assert bound["N"] == 2880 and bound["K"] == 1536
-                    assert tuple(
-                        bound[key]
-                        for key in (
-                            "BLOCK_M",
-                            "BLOCK_N",
-                            "BLOCK_K",
-                            "NUM_BUFFERS",
-                            "num_warps",
+                    if state["mode"] == "weight_tdm_permute":
+                        enabled = enabled and state["declared"]
+                        limit = (
+                            1440
+                            if state["declared"] and bound["num_tokens"] == 672
+                            else 0
                         )
-                    ) == (16, 256, 256, 2, 4)
+                    else:
+                        limit = 1440 if enabled else 0
+                    assert bound["WEIGHT_K_LIMIT"] == limit
+                    assert bound["WEIGHT_TDM_PERMUTE"] == bool(
+                        enabled and state["mode"] == "weight_tdm_permute"
+                    )
+                    assert bound["N"] == 2880 and bound["K"] == 1536
+                    tiles = (16, 256, 256, 2, 4)
+                    assert (
+                        tuple(
+                            bound[key]
+                            for key in (
+                                "BLOCK_M",
+                                "BLOCK_N",
+                                "BLOCK_K",
+                                "NUM_BUFFERS",
+                                "num_warps",
+                            )
+                        )
+                        == tiles
+                    )
                     assert bound["grid_n"] == 12
+                    assert bound["ROW_TILE_FACTOR"] == 1
                     assert grid == (bound["grid_m"] * 12,)
                     state["fc2"] += 1
                     state["candidate"] += int(enabled)
@@ -80,10 +103,19 @@ def wrapper(monkeypatch):
     assert state["fc1"] and state["fc2"]
 
 
-def stages(mod, state, case, weights, enabled):
+def fc2_call(mod, state, enabled, declared=True):
     state["expected"] = enabled
+    state["declared"] = declared
+    mod._GPT_OSS_FC2_WEIGHT_TDM_PERMUTE = (
+        enabled and state["mode"] == "weight_tdm_permute"
+    )
+    bound = declared and (enabled or state["mode"] == "weight_tdm_permute")
+    return partial(mod.moe_gemm_a8w4, zero_padded_K=1440 if bound else None)
+
+
+def stages(mod, state, case, weights, enabled):
+    fc2 = fc2_call(mod, state, enabled)
     intermediate = up(partial(mod.moe_gemm_a8w4, zero_padded_N=2880), case, weights)
-    fc2 = partial(mod.moe_gemm_a8w4, zero_padded_K=1440 if enabled else None)
     raw = down(fc2, intermediate, case, weights, False)
     final = down(fc2, intermediate, case, weights, True)
     return intermediate, raw, final
@@ -186,11 +218,11 @@ def test_fc2_zero_weight_k_nonzero_activation_padding(wrapper, weights):
     )
     assert torch.count_nonzero(intermediate[:, 1440:].view(torch.uint8)).item() > 0
     for scatter in (False, True):
-        state["expected"] = False
-        reference = down(mod.moe_gemm_a8w4, intermediate, case, weights, scatter)
-        state["expected"] = True
+        reference = down(
+            fc2_call(mod, state, False), intermediate, case, weights, scatter
+        )
         candidate = down(
-            partial(mod.moe_gemm_a8w4, zero_padded_K=1440),
+            fc2_call(mod, state, True),
             intermediate,
             case,
             weights,
@@ -221,9 +253,18 @@ def test_fc2_zero_weight_k_undeclared_tail_retains_stock(wrapper, weights):
     changed.copy_(w)
     changed[:, 11520:, :].fill_(0x11)
     changed_weights = [weights[0], (changed, scale, bias, layout)]
-    state["expected"] = False
-    zero_tail = down(mod.moe_gemm_a8w4, intermediate, case, weights, False)
-    nonzero_tail = down(mod.moe_gemm_a8w4, intermediate, case, changed_weights, False)
+    reference_call = fc2_call(mod, state, False, declared=False)
+    zero_tail = down(reference_call, intermediate, case, weights, False)
+    nonzero_tail = down(reference_call, intermediate, case, changed_weights, False)
     assert bool(torch.isfinite(nonzero_tail.float()).all())
     assert not torch.equal(zero_tail.view(torch.uint8), nonzero_tail.view(torch.uint8))
+    if state["mode"] == "weight_tdm_permute":
+        candidate = down(
+            fc2_call(mod, state, True, declared=False),
+            intermediate,
+            case,
+            changed_weights,
+            False,
+        )
+        assert_exact(candidate, nonzero_tail)
     assert not state["candidate"]
