@@ -230,15 +230,25 @@ def measure(graph, calls):
     return event_samples(graph, calls, 6, inner)
 
 
-def compiler_record(binary, pairs, full):
+def compiler_record(binary, pairs, full, block=BLOCK):
     asm = binary.asm["amdgcn"]
     import re
 
     private = int(re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)", asm)[1])
     fmas = len(re.findall(r"^\s+v_fma_f32\b", asm, re.M))
     assert private == 0 and bool(fmas) == bool(pairs)
+    loads = {}
+    for opcode in re.findall(r"^\s+((?:global|buffer|flat)_load_b\d+)\b", asm, re.M):
+        loads[opcode] = loads.get(opcode, 0) + 1
     if full:
-        assert re.search(r"^\s+global_load_b128\b", asm, re.M)
+        # Triton 3.9 uses buffer instructions when the pointer range permits it.
+        expected = block // (4 * binary.metadata.num_warps * 32)
+        assert sum(loads.values()) == expected
+        assert set(loads) <= {"global_load_b128", "buffer_load_b128"}
+        assert (
+            sum(loads.get(name, 0) for name in ("global_load_b128", "buffer_load_b128"))
+            == expected
+        )
     return dict(
         pairs=pairs,
         full=full,
@@ -247,6 +257,7 @@ def compiler_record(binary, pairs, full):
         vgpr=int(re.search(r"\.vgpr_count:\s+(\d+)", asm)[1]),
         sgpr=int(re.search(r"\.sgpr_count:\s+(\d+)", asm)[1]),
         static_fma_sites=fmas,
+        read_load_opcodes=loads,
         assembly_sha256=hashlib.sha256(asm.encode()).hexdigest(),
         cache_hash=binary.hash,
     )
