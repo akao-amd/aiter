@@ -414,11 +414,16 @@ def main():
         amendment=1,
         completed=False,
         gpu=os.environ["HIP_VISIBLE_DEVICES"],
-        twin_busy=int(os.environ.get("OW_TWIN_BUSY", "0")),
+        twin_busy=int(os.environ["TWIN_BUSY"]),
         aiter_head=subprocess.check_output(
             ["git", "rev-parse", "HEAD"], text=True
         ).strip(),
         script_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        content_replay_sha256=hashlib.sha256(
+            Path(__file__).with_name("attention_cache_replay.py").read_bytes()
+        ).hexdigest(),
+        content_replay_oracle="same-input-fresh-stock",
+        nomination_allowed=False,
         correctness=[],
         blocks=[],
         idle=[],

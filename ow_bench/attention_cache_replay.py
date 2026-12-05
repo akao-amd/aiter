@@ -57,13 +57,20 @@ def content_replay(ua, fixture, variant, *, backend, steer, flip_pool_sign):
                         **backend.kwargs_for(fixture, selected != "stock", out=eager)
                     )
                 torch.testing.assert_close(
-                    outputs[selected].float(), eager.float(), atol=0, rtol=0
+                    outputs[selected].view(torch.uint8),
+                    eager.view(torch.uint8),
+                    atol=0,
+                    rtol=0,
                 )
                 fresh[selected], eager_audits[selected] = eager, observed
-            if name == "v":
-                torch.testing.assert_close(
-                    fresh["stock"].float(), -original["stock"].float(), atol=0, rtol=0
-                )
+            torch.testing.assert_close(
+                fresh[variant].view(torch.uint8),
+                fresh["stock"].view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+            # REQ16r1: stock PV partials are not exactly odd under V negation.
+            # Same-input fresh/replay/stock equality is the correctness oracle.
             phase = dict(
                 pool=name,
                 status="pass",
@@ -72,7 +79,9 @@ def content_replay(ua, fixture, variant, *, backend, steer, flip_pool_sign):
                     fresh[variant], fresh["stock"], fp8=fp8
                 ),
                 replay_vs_fresh_exact=True,
-                v_stock_negation_exact=name == "v",
+                candidate_stock_bytes_exact=True,
+                v_stock_negation_exact=name == "v"
+                and torch.equal(fresh["stock"].float(), -original["stock"].float()),
                 eager_audits=eager_audits,
             )
         finally:
@@ -85,8 +94,16 @@ def content_replay(ua, fixture, variant, *, backend, steer, flip_pool_sign):
         torch.cuda.synchronize()
         for selected in ("stock", variant):
             torch.testing.assert_close(
-                outputs[selected].float(), original[selected].float(), atol=0, rtol=0
+                outputs[selected].view(torch.uint8),
+                original[selected].view(torch.uint8),
+                atol=0,
+                rtol=0,
             )
         phase["restored_replay_exact"] = True
         phases.append(phase)
-    return dict(status="pass", phases=phases, capture_audits=captures)
+    return dict(
+        status="pass",
+        oracle="same-input-fresh-stock",
+        phases=phases,
+        capture_audits=captures,
+    )

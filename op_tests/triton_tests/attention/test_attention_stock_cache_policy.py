@@ -168,7 +168,10 @@ def test_public_unsupported_shape_keeps_cg(monkeypatch, case):
 
 
 @pytest.mark.parametrize("fp8", [False, True])
-@pytest.mark.parametrize("fault", [None, "stale", "weak", "eager_raises"])
+@pytest.mark.parametrize(
+    "fault",
+    [None, "stock_asymmetric", "candidate_error", "stale", "weak", "eager_raises"],
+)
 def test_content_replay_rejects_stale_output_and_restores_bytes(
     monkeypatch, fp8, fault
 ):
@@ -188,7 +191,7 @@ def test_content_replay_rejects_stale_output_and_restores_bytes(
         name: fixture["call"][name].view(torch.uint8).clone() for name in ("k", "v")
     }
     fake = SimpleNamespace(e4m3_dtype=torch.float8_e4m3fn)
-    state = dict(capturing=False, replaying=False)
+    state = dict(capturing=False, replaying=False, variant="stock")
 
     def attention(k, v, out):
         kval, vval = k.float().mean().item(), v.float().mean().item()
@@ -203,12 +206,22 @@ def test_content_replay_rejects_stale_output_and_restores_bytes(
             kval = 0.5
         if fault == "stale" and state["replaying"]:
             kval, vval = 0.5, 1.0
-        out.fill_((kval + 1) * vval)
+        value = (kval + 1) * vval
+        if fault == "stock_asymmetric" and vval < 0:
+            value += 0.25 if fp8 else 0.015625
+        if fault == "candidate_error" and state["variant"] == "kv-cache" and vval < 0:
+            value += 0.25
+        out.fill_(value)
 
     @contextmanager
     def steer(_ua, variant, observed):
         observed.update(producer=[dict(variant=variant)], reduce=[dict()])
-        yield
+        previous = state["variant"]
+        state["variant"] = variant
+        try:
+            yield
+        finally:
+            state["variant"] = previous
 
     def kwargs_for(fixture, candidate, *, out):
         return dict(k=fixture["call"]["k"], v=fixture["call"]["v"], out=out)
@@ -235,7 +248,7 @@ def test_content_replay_rejects_stale_output_and_restores_bytes(
         sweep=SimpleNamespace(capture=capture),
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
-    if fault is None:
+    if fault in (None, "stock_asymmetric"):
         result = content_replay(
             fake,
             fixture,
@@ -249,9 +262,13 @@ def test_content_replay_rejects_stale_output_and_restores_bytes(
             "v",
         ]
         assert all(
-            p["restored_replay_exact"] and p["replay_vs_fresh_exact"]
+            p["restored_replay_exact"]
+            and p["replay_vs_fresh_exact"]
+            and p["candidate_stock_bytes_exact"]
             for p in result["phases"]
         )
+        assert result["oracle"] == "same-input-fresh-stock"
+        assert result["phases"][1]["v_stock_negation_exact"] is (fault is None)
     else:
         with pytest.raises((AssertionError, RuntimeError)):
             content_replay(
