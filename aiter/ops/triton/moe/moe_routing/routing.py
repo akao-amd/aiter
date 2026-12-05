@@ -1,3 +1,4 @@
+# opt_weekend BRIEF v1 + Amendment1
 import os
 from dataclasses import dataclass, field
 
@@ -16,6 +17,9 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _GPT_OSS_FUSED_ROUTING = os.environ.get("AITER_GPT_OSS_FUSED_ROUTING", "0") == "1"
+_GPT_OSS_ROUTING_EXPERT_GROUPS = os.environ.get(
+    "AITER_GPT_OSS_ROUTING_EXPERT_GROUPS", "1"
+)
 
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
@@ -179,8 +183,18 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m):
     raw, padded, block_map, _, _, _ = _compute_expt_data_internal(
         128, n_gates, block_m, device
     )
-    config = get_moe_dispatch("MOE-ROUTING-DECODE", get_arch(), "triton")["sort"]
-    _combined_routing_decode[(128,)](
+    dispatch = get_moe_dispatch("MOE-ROUTING-DECODE", get_arch(), "triton")
+    config = dispatch["sort"]
+    experts_per_program = 1
+    if (
+        n_tokens == 168
+        and get_arch() == "gfx1250"
+        and _GPT_OSS_ROUTING_EXPERT_GROUPS in ("2", "4", "8")
+    ):
+        config = dict(dispatch["sort_grouped"][_GPT_OSS_ROUTING_EXPERT_GROUPS])
+        experts_per_program = config["EXPERTS_PER_PROGRAM"]
+        assert str(experts_per_program) == _GPT_OSS_ROUTING_EXPERT_GROUPS
+    _combined_routing_decode[(128 // experts_per_program,)](
         gather,
         scatter,
         weights,
