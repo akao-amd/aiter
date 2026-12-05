@@ -745,6 +745,16 @@ def moe_gemm_a8w4(
                 and config["num_warps"] == 4
                 and gammas is None
             ),
+            PACKED_EPILOGUE_STORE=(
+                _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and row_tile_factor == 2
+                and config["num_warps"] == 4
+                and gammas is None
+                and y_ptr.dtype == torch.float8_e4m3fn
+                and stride_y_n == 1
+                and stride_y_m % 4 == 0
+                and N % 8 == 0
+            ),
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(

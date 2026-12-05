@@ -35,7 +35,12 @@ _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(
     "_moe_gemm_a8w4_decode",
     _MOE_GEMM_A8W4_REPR_KEYS
-    + ["ROW_TILE_FACTOR", "SPARSE_ROW_WMMA", "SPARSE_ROW_EPILOGUE"],
+    + [
+        "ROW_TILE_FACTOR",
+        "SPARSE_ROW_WMMA",
+        "SPARSE_ROW_EPILOGUE",
+        "PACKED_EPILOGUE_STORE",
+    ],
 )
 
 # The persistent decode kernel has no EP_SCATTER epilogue (its writeback sits
@@ -897,6 +902,18 @@ def _moe_gemm_a8w4_decode_persistent(
 
 
 @gluon.jit
+def _pack_fp8x4(out):
+    # Group four adjacent column bytes within each thread's registers.
+    BM: gl.constexpr = out.shape[0]
+    BN: gl.constexpr = out.shape[1]
+    byte_values = out.to(gl.uint8, bitcast=True).to(gl.uint32)
+    lo, hi = byte_values.reshape(BM, BN // 4, 2, 2).split()
+    b0, b2 = lo.split()
+    b1, b3 = hi.split()
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+
+@gluon.jit
 def _sparse_fc1_epilogue(
     acc, xscale, bias, quant_scale, alpha, limit, ADD_RESIDUAL: gl.constexpr, second
 ):
@@ -1017,6 +1034,7 @@ def _moe_gemm_a8w4_decode(
     ROW_TILE_FACTOR: gl.constexpr = 1,
     SPARSE_ROW_WMMA: gl.constexpr = False,
     SPARSE_ROW_EPILOGUE: gl.constexpr = False,
+    PACKED_EPILOGUE_STORE: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1825,16 +1843,36 @@ def _moe_gemm_a8w4_decode(
         # put garbage (up to ~1e38) into a few MoE rows per million calls.
         # buffer_store voffset is 32-bit bytes; the tile origin stays in the
         # index_type pointer. The offset is only this tile's rows and columns.
-        OUT_LAYOUT: gl.constexpr = out.type.layout
         tile_m = block_id * BLOCK_M
         tile_n = pid_n * OUT_BLOCK_N
         Y += (start_m.to(index_type) + tile_m.to(index_type)) * stride_y_m
         Y += tile_n.to(index_type) * stride_y_n
-        in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, OUT_LAYOUT))
-        in_n = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, OUT_LAYOUT))
-        mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[None, :]
-        offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
-        gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
+        if PACKED_EPILOGUE_STORE:
+            gl.static_assert(SPARSE_ROW_EPILOGUE and ROW_TILE_FACTOR == 2)
+            gl.static_assert(Y.dtype.element_ty == gl.float8e4nv)
+            gl.static_assert(OUT_BLOCK_N % 4 == 0)
+            # The wrapper checks contiguous columns, aligned rows and whole
+            # four-byte column groups. Keep the same row/column ownership.
+            packed = _pack_fp8x4(out)
+            PACKED_LAYOUT: gl.constexpr = packed.type.layout
+            in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, PACKED_LAYOUT))
+            in_n = gl.arange(
+                0, OUT_BLOCK_N // 4, layout=gl.SliceLayout(0, PACKED_LAYOUT)
+            )
+            mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n // 4 + in_n) < yN // 4)[
+                None, :
+            ]
+            offs_y = in_m[:, None] * (stride_y_m // 4) + in_n[None, :]
+            gl.amd.gfx1250.buffer_store(
+                packed, Y.to(gl.pointer_type(gl.uint32)), offs_y, mask=mask_y
+            )
+        else:
+            OUT_LAYOUT: gl.constexpr = out.type.layout
+            in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, OUT_LAYOUT))
+            in_n = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, OUT_LAYOUT))
+            mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[None, :]
+            offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
+            gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
 
 
 def _gather_idx_dtype(gather_indx):
