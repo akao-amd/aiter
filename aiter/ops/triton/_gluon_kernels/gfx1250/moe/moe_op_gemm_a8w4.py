@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "DIRECT_WEIGHT_BUFFER",
     ],
 )
 
@@ -962,6 +963,33 @@ def _sparse_wmma_rows(x, w, scales, acc, second):
     return gl.convert_layout(result, parent, assert_trivial=True)
 
 
+@gluon.jit
+def _load_fc2_weight_buffer(
+    W,
+    pid_n,
+    k_tile,
+    N,
+    stride_w_n: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NATIVE_BLOCK_K_W: gl.constexpr,
+    WEIGHT_K_LIMIT: gl.constexpr,
+    DOT_LAYOUT_W: gl.constexpr,
+):
+    n = gl.arange(0, BLOCK_N, layout=gl.SliceLayout(0, DOT_LAYOUT_W))
+    kb = gl.arange(0, NATIVE_BLOCK_K_W, layout=gl.SliceLayout(1, DOT_LAYOUT_W))
+    W += pid_n * (BLOCK_N // 16) * stride_w_n + k_tile * NATIVE_BLOCK_K_W * 16
+    offsets = (
+        (n[None, :] // 16) * stride_w_n
+        + (kb[:, None] // 16) * 256
+        + (n[None, :] % 16) * 16
+        + kb[:, None] % 16
+    )
+    mask = (n[None, :] < N - pid_n * BLOCK_N) & (
+        kb[:, None] < WEIGHT_K_LIMIT // 2 - k_tile * NATIVE_BLOCK_K_W
+    )
+    return gl.amd.gfx1250.buffer_load(W, offsets, mask=mask, other=0)
+
+
 @gluon.jit(
     launch_metadata=matmul_launch_metadata,
     do_not_specialize=["num_tokens"],
@@ -1039,9 +1067,17 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    DIRECT_WEIGHT_BUFFER: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if DIRECT_WEIGHT_BUFFER:
+        gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
+        gl.static_assert(not is_x_microscaled and GatherIndx is None)
+        gl.static_assert(WEIGHT_K_LIMIT == 1440)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and BLOCK_K == 256)
+        gl.static_assert(num_warps == 4 and NUM_BUFFERS == 2 and ROW_TILE_FACTOR == 1)
+        gl.static_assert(not EP_SCATTER and not HAS_MX_OUT)
     if WEIGHT_K_LIMIT:
         gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)
@@ -1054,7 +1090,7 @@ def _moe_gemm_a8w4_decode(
     if is_x_microscaled and X_SCALE_TDM:
         NUM_TDM_OPS: gl.constexpr = 4
     else:
-        NUM_TDM_OPS: gl.constexpr = 3
+        NUM_TDM_OPS: gl.constexpr = 2 if DIRECT_WEIGHT_BUFFER else 3
     w_type: gl.constexpr = W.dtype.element_ty
     gl.static_assert(w_type == gl.uint8, "mx_weight_ptr must be uint8 or fp8")
     gl.static_assert(
@@ -1367,13 +1403,15 @@ def _moe_gemm_a8w4_decode(
         )
 
     read_idx = 0
+    w_read_tile = 0
     write_idx = 0
     for _ in gl.static_range(NUM_BUFFERS - 1):
-        gl.amd.gfx1250.tdm.async_load(
-            w_desc,
-            [off_w_n, 0],
-            w_buffer.index(write_idx % NUM_BUFFERS),
-        )
+        if not DIRECT_WEIGHT_BUFFER:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+            )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
                 x_desc,
@@ -1413,11 +1451,12 @@ def _moe_gemm_a8w4_decode(
                 async_copy.commit_group()
                 xs_ptrs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc,
-            add_offsets=[0, PACKED_BLOCK_K_W],
-            clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
-        )
+        if not DIRECT_WEIGHT_BUFFER:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1439,11 +1478,12 @@ def _moe_gemm_a8w4_decode(
     if NUM_BUFFERS == 1:
         num_k_iter -= 1
 
-        gl.amd.gfx1250.tdm.async_load(
-            w_desc,
-            [off_w_n, 0],
-            w_buffer.index(write_idx % NUM_BUFFERS),
-        )
+        if not DIRECT_WEIGHT_BUFFER:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+            )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
                 x_desc,
@@ -1487,11 +1527,12 @@ def _moe_gemm_a8w4_decode(
                     cur_x_scales = gl.amd.gfx1250.buffer_load(XMxScale, xs_offs)
                     xs_offs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc,
-            add_offsets=[0, PACKED_BLOCK_K_W],
-            clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
-        )
+        if not DIRECT_WEIGHT_BUFFER:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1505,13 +1546,27 @@ def _moe_gemm_a8w4_decode(
                 clamp_bounds=CLAMP_BOUNDS,
             )
 
-        gl.amd.gfx1250.tdm.async_wait(NUM_BUFFERS * NUM_TDM_OPS - 1)
-        w_buffer_slice = w_buffer.index(read_idx % NUM_BUFFERS)
-        if PRESHUFFLED:
-            w_buffer_slice = unshuffle_weight_gfx1250(
-                w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W
+        if DIRECT_WEIGHT_BUFFER:
+            cur_w = _load_fc2_weight_buffer(
+                W,
+                pid_n,
+                w_read_tile,
+                N,
+                stride_w_n,
+                BLOCK_N,
+                NATIVE_BLOCK_K_W,
+                WEIGHT_K_LIMIT,
+                DOT_LAYOUT_W,
             )
-        cur_w = w_buffer_slice.permute((1, 0)).load(layout=DOT_LAYOUT_W)
+            w_read_tile += 1
+        else:
+            gl.amd.gfx1250.tdm.async_wait(NUM_BUFFERS * NUM_TDM_OPS - 1)
+            w_buffer_slice = w_buffer.index(read_idx % NUM_BUFFERS)
+            if PRESHUFFLED:
+                w_buffer_slice = unshuffle_weight_gfx1250(
+                    w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W
+                )
+            cur_w = w_buffer_slice.permute((1, 0)).load(layout=DOT_LAYOUT_W)
 
         gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * NUM_TDM_OPS)
         if is_x_microscaled and not X_SCALE_TDM and NUM_BUFFERS > 1:
@@ -1544,11 +1599,12 @@ def _moe_gemm_a8w4_decode(
             )
 
     for k in range(num_k_iter - (NUM_BUFFERS - 1)):
-        gl.amd.gfx1250.tdm.async_load(
-            w_desc,
-            [off_w_n, 0],
-            w_buffer.index(write_idx % NUM_BUFFERS),
-        )
+        if not DIRECT_WEIGHT_BUFFER:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+            )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
                 x_desc,
@@ -1592,11 +1648,12 @@ def _moe_gemm_a8w4_decode(
                     cur_x_scales = gl.amd.gfx1250.buffer_load(XMxScale, xs_offs)
                     xs_offs += MX_SCALE_BLOCK_K
 
-        w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
-            w_desc,
-            add_offsets=[0, PACKED_BLOCK_K_W],
-            clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
-        )
+        if not DIRECT_WEIGHT_BUFFER:
+            w_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                w_desc,
+                add_offsets=[0, PACKED_BLOCK_K_W],
+                clamp_bounds=CLAMP_BOUNDS or WEIGHT_K_LIMIT > 0,
+            )
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1612,13 +1669,27 @@ def _moe_gemm_a8w4_decode(
 
         write_idx += 1
 
-        gl.amd.gfx1250.tdm.async_wait(NUM_BUFFERS * NUM_TDM_OPS - 1)
-        w_buffer_slice = w_buffer.index(read_idx % NUM_BUFFERS)
-        if PRESHUFFLED:
-            w_buffer_slice = unshuffle_weight_gfx1250(
-                w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W
+        if DIRECT_WEIGHT_BUFFER:
+            cur_w = _load_fc2_weight_buffer(
+                W,
+                pid_n,
+                w_read_tile,
+                N,
+                stride_w_n,
+                BLOCK_N,
+                NATIVE_BLOCK_K_W,
+                WEIGHT_K_LIMIT,
+                DOT_LAYOUT_W,
             )
-        cur_w = w_buffer_slice.permute((1, 0)).load(layout=DOT_LAYOUT_W)
+            w_read_tile += 1
+        else:
+            gl.amd.gfx1250.tdm.async_wait(NUM_BUFFERS * NUM_TDM_OPS - 1)
+            w_buffer_slice = w_buffer.index(read_idx % NUM_BUFFERS)
+            if PRESHUFFLED:
+                w_buffer_slice = unshuffle_weight_gfx1250(
+                    w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W
+                )
+            cur_w = w_buffer_slice.permute((1, 0)).load(layout=DOT_LAYOUT_W)
 
         gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * NUM_TDM_OPS)
         if is_x_microscaled and not X_SCALE_TDM and NUM_BUFFERS > 1:
@@ -1679,16 +1750,30 @@ def _moe_gemm_a8w4_decode(
     # The first NUM_BUFFERS-1 iterations still use the pre-load / WMMA pattern.
     for k_ep in gl.static_range(NUM_BUFFERS - 1):
 
-        gl.amd.gfx1250.tdm.async_wait(
-            (NUM_BUFFERS - 1 - k_ep) * NUM_TDM_OPS - 1 + TDM_BIAS_WAIT
-        )
-
-        w_buffer_slice = w_buffer.index(read_idx % NUM_BUFFERS)
-        if PRESHUFFLED:
-            w_buffer_slice = unshuffle_weight_gfx1250(
-                w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W
+        if DIRECT_WEIGHT_BUFFER:
+            cur_w = _load_fc2_weight_buffer(
+                W,
+                pid_n,
+                w_read_tile,
+                N,
+                stride_w_n,
+                BLOCK_N,
+                NATIVE_BLOCK_K_W,
+                WEIGHT_K_LIMIT,
+                DOT_LAYOUT_W,
             )
-        cur_w = w_buffer_slice.permute((1, 0)).load(layout=DOT_LAYOUT_W)
+            w_read_tile += 1
+        else:
+            gl.amd.gfx1250.tdm.async_wait(
+                (NUM_BUFFERS - 1 - k_ep) * NUM_TDM_OPS - 1 + TDM_BIAS_WAIT
+            )
+
+            w_buffer_slice = w_buffer.index(read_idx % NUM_BUFFERS)
+            if PRESHUFFLED:
+                w_buffer_slice = unshuffle_weight_gfx1250(
+                    w_buffer_slice, BLOCK_N, NATIVE_BLOCK_K_W
+                )
+            cur_w = w_buffer_slice.permute((1, 0)).load(layout=DOT_LAYOUT_W)
 
         gl.amd.gfx1250.tdm.async_wait(
             (NUM_BUFFERS - 2 - k_ep) * NUM_TDM_OPS + TDM_BIAS_WAIT
