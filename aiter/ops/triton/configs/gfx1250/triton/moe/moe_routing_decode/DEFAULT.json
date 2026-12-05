@@ -1,0 +1,7 @@
+{
+    "sort": {
+        "num_warps": 4,
+        "num_stages": 1,
+        "waves_per_eu": 0
+    }
+}
