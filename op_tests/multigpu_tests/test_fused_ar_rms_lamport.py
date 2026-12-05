@@ -65,9 +65,10 @@ CALLS = 10
 REPLAYS = 20
 # (n, m) of the mixed sequence: hidden 256 to 8192 in whole waves of packs, row
 # counts on both sides of the CU count (256), where a row stops being a cluster
-STRESS_NS = [2048, 7168, 256, 4096, 6144, 8192, 5120]
-STRESS_MS = [1, 300, 3, 255, 256, 17, 1]
-GRAPH_CASES = [(7168, 4), (4096, 300), (2048, 64)]
+# 2880 (gpt-oss) and 2880-like widths are not whole waves of packs: padded rows
+STRESS_NS = [2048, 7168, 256, 4096, 2880, 6144, 8192, 5120, 2880, 520]
+STRESS_MS = [1, 300, 3, 255, 168, 256, 17, 1, 44, 9]
+GRAPH_CASES = [(7168, 4), (4096, 300), (2048, 64), (2880, 168), (2880, 8)]
 
 
 def make_inputs(tp, rank, seed, m, n, dtype, nan=False):
@@ -268,7 +269,8 @@ def check_mixed_sequence(ca, tp, rank, dtype):
 
     # the largest row count of each width that fits the cap, then the sequence;
     # the second pass flips which calls are FP8
-    cases = [(n, max_bytes // (n * dtype.itemsize)) for n in STRESS_NS]
+    # (a padded row takes its padded width of the inbox)
+    cases = [(n, max_bytes // (-(-n // 256) * 256 * dtype.itemsize)) for n in STRESS_NS]
     cases += list(zip(STRESS_NS, STRESS_MS))
     for i, (n, m) in enumerate(cases * 2):
         check(i, m, n, (i + i // len(cases)) % 2 == 1, nan=i % 3 == 0)

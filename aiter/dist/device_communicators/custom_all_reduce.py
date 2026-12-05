@@ -329,6 +329,9 @@ _LAMPORT_AR_RMS_GRAIN = 512
 # block (kLamportRowMaxThreads), in elements of a 2-byte dtype.
 _LAMPORT_AR_RMS_HIDDEN_GRAIN = 256
 _LAMPORT_AR_RMS_MAX_HIDDEN = 8192
+# A hidden of whole 16B packs that is not whole waves (e.g. gpt-oss 2880) runs
+# padded up to the grain inside the kernel: the inbox then takes the padded row.
+_LAMPORT_AR_RMS_PACK = 8
 
 
 def _resolve_lamport_ar_rms_max_size(
@@ -2665,7 +2668,9 @@ class CustomAllreduce:
         if self.disabled or self._lamport_max_bytes <= 0:
             return False
         hidden = w.numel()
-        nbytes = inp.numel() * inp.element_size()
+        padded = -(-hidden // _LAMPORT_AR_RMS_HIDDEN_GRAIN) * _LAMPORT_AR_RMS_HIDDEN_GRAIN
+        rows = inp.numel() // hidden if hidden > 0 else 0
+        nbytes = rows * padded * inp.element_size()
         return (
             inp.dtype in (torch.float16, torch.bfloat16)
             and res_inp.dtype == w.dtype == inp.dtype
@@ -2674,8 +2679,8 @@ class CustomAllreduce:
             and w.is_contiguous()
             and inp.shape[-1] == res_inp.shape[-1] == hidden == out_hidden_dim
             and res_inp.numel() == inp.numel()
-            and hidden % _LAMPORT_AR_RMS_HIDDEN_GRAIN == 0
-            and hidden <= _LAMPORT_AR_RMS_MAX_HIDDEN
+            and hidden % _LAMPORT_AR_RMS_PACK == 0
+            and padded <= _LAMPORT_AR_RMS_MAX_HIDDEN
             and 0 < nbytes <= self._lamport_max_bytes
         )
 
