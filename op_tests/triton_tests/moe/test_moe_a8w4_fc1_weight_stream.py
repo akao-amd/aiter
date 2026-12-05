@@ -54,7 +54,7 @@ def wrapper(monkeypatch):
 
             def checked(*pos, **kwargs):
                 bound = dict(zip(kernel.arg_names, pos)) | kwargs
-                audit_flags(bound)
+                audit_flags(bound, sparse_wmma=state["sparse"])
                 fc1 = bound["APPLY_SWIGLU"]
                 enabled = bool(
                     fc1
