@@ -1307,6 +1307,7 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "num_stages",
         "IS_Q_FP8",
         "USE_SINKS",
+        "STATIC_KV_STRIDES",
     ],
 )
 
@@ -1337,6 +1338,7 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    STATIC_KV_STRIDES: tl.constexpr = False,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1347,6 +1349,13 @@ def kernel_unified_attention_decode_2h(
     """
     HD: tl.constexpr = 64
     TILE: tl.constexpr = 64
+    # BRIEF.md v1 + Amendment1: fixed NHD strides keep page addresses in int64.
+    if STATIC_KV_STRIDES:
+        tl.static_assert(num_query_heads == 32)
+        stride_k_cache_0 = tl.constexpr(TILE * 4 * HD)
+        stride_k_cache_1 = tl.constexpr(4 * HD)
+        stride_v_cache_0 = tl.constexpr(TILE * 4 * HD)
+        stride_v_cache_1 = tl.constexpr(4 * HD)
     # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)
     tl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
     pair_idx = tl.program_id(0)

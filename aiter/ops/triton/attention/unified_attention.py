@@ -64,6 +64,8 @@ except:  # noqa: E722
 
 # Max NUM_SEGMENTS the gluon reduce holds in-thread; larger split counts fall back to the Triton reduce_segments.
 _GLUON_REDUCE_MAX_SEGMENTS = 8
+# BRIEF.md v1 + Amendment1: specialize fixed NHD geometry to reduce address work.
+_UA_STATIC_KV_STRIDES = os.environ.get("AITER_UA_STATIC_KV_STRIDES", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -1134,6 +1136,21 @@ def decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) ->
     )
 
 
+def _gfx1250_static_kv_strides_enabled(
+    params: _UAParams, tile_size: int, num_segments: int
+) -> bool:
+    """Use fixed TP2 NHD strides only for supported FP8 two-head decode."""
+    return (
+        _UA_STATIC_KV_STRIDES
+        and DEVICE_ARCH == "gfx1250"
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.q_dtype == e4m3_dtype
+        and decode_2h_supported(params, tile_size, num_segments)
+        and params.k.stride() == params.v.stride() == (16384, 256, 64, 1)
+    )
+
+
 def _unified_attention_decode_2h(
     params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
 ):
@@ -1167,6 +1184,9 @@ def _unified_attention_decode_2h(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
+        STATIC_KV_STRIDES=_gfx1250_static_kv_strides_enabled(
+            params, TILE_SIZE, NUM_SEGMENTS
+        ),
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],
