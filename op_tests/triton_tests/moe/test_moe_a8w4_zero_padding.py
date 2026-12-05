@@ -56,10 +56,19 @@ def launch_audit(monkeypatch):
                     actual = bound["ZERO_PAD_N"]
                     assert actual == state["expected"]
                     state["actual"].append(actual)
+                    expected_n = (
+                        23
+                        if actual
+                        else (bound["N"] + bound["BLOCK_N"] - 1) // bound["BLOCK_N"]
+                    )
+                    assert bound["grid_n"] == expected_n
+                    assert grid == (bound["grid_m"] * expected_n,)
                     if actual:
                         assert bound["N"] == 3072 and bound["K"] == 2944
                         assert bound["BLOCK_M"] == 32 and bound["BLOCK_N"] == 128
                         assert bound["num_warps"] == 4 and bound["ROW_TILE_FACTOR"] == 2
+                else:
+                    assert not bound["ZERO_PAD_N"]
                 return launch(*args, **kwargs)
 
             return checked
