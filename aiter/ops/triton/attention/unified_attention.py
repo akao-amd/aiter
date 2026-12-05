@@ -66,6 +66,7 @@ except:  # noqa: E722
 _GLUON_REDUCE_MAX_SEGMENTS = 8
 # BRIEF.md v1 + Amendment1: test lower split setup/merge work at the serving cap.
 _UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
+_UA_PRIMARY_DECODE_DIRECT = os.environ.get("AITER_UA_PRIMARY_DECODE_DIRECT", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -758,6 +759,10 @@ def unified_attention(
         NUM_SEGMENTS = _gfx1250_primary_decode_split(
             params, backend, split_decode, TILE_SIZE, NUM_SEGMENTS
         )
+        if not (skip_reduce or epilogue) and _gfx1250_primary_decode_direct(
+            params, backend, split_decode, TILE_SIZE, NUM_SEGMENTS
+        ):
+            NUM_SEGMENTS = 1
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -1171,8 +1176,8 @@ def _unified_attention_decode_2h(
         (params.num_kv_heads // 2, params.num_seqs, NUM_SEGMENTS)
     ](
         segm_output_ptr=segm_output,
-        segm_max_ptr=segm_max,
-        segm_expsum_ptr=segm_expsum,
+        segm_max_ptr=segm_max if NUM_SEGMENTS > 1 else None,
+        segm_expsum_ptr=segm_expsum if NUM_SEGMENTS > 1 else None,
         query_ptr=params.q,
         key_cache_ptr=params.k,
         value_cache_ptr=params.v,
@@ -1194,10 +1199,38 @@ def _unified_attention_decode_2h(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
+        OUTPUT_DIRECT=NUM_SEGMENTS == 1,
+        NUM_OUTPUT_TOKENS=params.num_tokens if NUM_SEGMENTS == 1 else 0,
+        output_stride_0=params.out.stride(0) if NUM_SEGMENTS == 1 else 0,
+        output_stride_1=params.out.stride(1) if NUM_SEGMENTS == 1 else 0,
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],
     )
+
+
+def _gfx1250_primary_decode_direct(
+    params: _UAParams, backend: str, producer, tile_size: int, num_segments: int
+) -> bool:
+    """Select direct BF16 output for the opt-in primary full-decode row."""
+    if not (
+        _UA_PRIMARY_DECODE_DIRECT
+        and DEVICE_ARCH == "gfx1250"
+        and backend == "gluon"
+        and producer is _unified_attention_decode_2h
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.q_dtype == e4m3_dtype
+        and params.out.dtype == torch.bfloat16
+        and params.out.shape == params.q.shape
+        and params.out.stride(-1) == 1
+        and params.num_tokens <= params.num_seqs
+        and decode_2h_supported(params, tile_size, num_segments)
+    ):
+        return False
+    config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    row = config.get("PRIMARY_DECODE_SPLIT")
+    return row is not None and params.num_seqs == row["NUM_SEQS"]
 
 
 # Triton split-KV decode producers, most specialised first. Each one writes the same

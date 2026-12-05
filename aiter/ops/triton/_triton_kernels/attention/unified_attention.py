@@ -1307,6 +1307,8 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "num_stages",
         "IS_Q_FP8",
         "USE_SINKS",
+        "OUTPUT_DIRECT",
+        "NUM_OUTPUT_TOKENS",
     ],
 )
 
@@ -1337,6 +1339,10 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    OUTPUT_DIRECT: tl.constexpr = False,
+    NUM_OUTPUT_TOKENS: tl.constexpr = 0,
+    output_stride_0: tl.int64 = 0,
+    output_stride_1: tl.int64 = 0,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1344,14 +1350,20 @@ def kernel_unified_attention_decode_2h(
     heads' K at once through a block-diagonal Q (zeros outside each row's own head half);
     PV accumulates [16, 128] and each row keeps its own head's half. Writes the same split
     partials as kernel_unified_attention with GRID_3D (split KV only), so the same reduce follows.
+    OUTPUT_DIRECT uses one segment and writes normalized BF16 without partial buffers.
     """
     HD: tl.constexpr = 64
     TILE: tl.constexpr = 64
-    # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)
-    tl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
+    tl.static_assert(
+        NUM_SEGMENTS_PER_SEQ == 1 if OUTPUT_DIRECT else NUM_SEGMENTS_PER_SEQ > 1
+    )
     pair_idx = tl.program_id(0)
     seq_idx = tl.program_id(1)
-    segm_idx = tl.program_id(2)
+    segm_idx = 0 if OUTPUT_DIRECT else tl.program_id(2)
+    if OUTPUT_DIRECT:
+        # Metadata padding can have no Q or output rows behind it.
+        if seq_idx >= NUM_OUTPUT_TOKENS:
+            return
     RCP_LN2 = 1.4426950408889634
     qk_scale = scale * RCP_LN2
 
@@ -1359,6 +1371,18 @@ def kernel_unified_attention_decode_2h(
     tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
     segm_tile_start = segm_idx * tiles_per_segment
     if segm_tile_start * TILE >= seq_len:
+        if OUTPUT_DIRECT:
+            empty_heads = pair_idx * 16 + tl.arange(0, 16)
+            empty_dims = tl.arange(0, HD)
+            empty_offset = (
+                seq_idx.to(tl.int64) * output_stride_0
+                + empty_heads[:, None] * output_stride_1
+                + empty_dims[None, :]
+            )
+            tl.store(
+                segm_output_ptr + empty_offset,
+                tl.full((16, HD), 0.0, tl.float32),
+            )
         return
     num_tiles = cdiv_fn(seq_len, TILE)
     tile_end = tl.minimum(segm_tile_start + tiles_per_segment, num_tiles)
@@ -1436,20 +1460,29 @@ def kernel_unified_attention_decode_2h(
     sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
     out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
     offs_d = tl.arange(0, HD)
-    segm_output_offset = (
-        seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HD)
-        + q_head[:, None] * (NUM_SEGMENTS_PER_SEQ * HD)
-        + segm_idx * HD
-        + offs_d[None, :]
-    )
-    tl.store(segm_output_ptr + segm_output_offset, out)
-    segm_offset = (
-        seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
-        + q_head * NUM_SEGMENTS_PER_SEQ
-        + segm_idx
-    )
-    tl.store(segm_max_ptr + segm_offset, M)
-    tl.store(segm_expsum_ptr + segm_offset, L)
+    if OUTPUT_DIRECT:
+        output_offset = (
+            seq_idx.to(tl.int64) * output_stride_0
+            + q_head[:, None] * output_stride_1
+            + offs_d[None, :]
+        )
+        out = tl.where(L[:, None] == 0.0, 0.0, out / L[:, None])
+        tl.store(segm_output_ptr + output_offset, out)
+    else:
+        segm_output_offset = (
+            seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HD)
+            + q_head[:, None] * (NUM_SEGMENTS_PER_SEQ * HD)
+            + segm_idx * HD
+            + offs_d[None, :]
+        )
+        tl.store(segm_output_ptr + segm_output_offset, out)
+        segm_offset = (
+            seq_idx.to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ)
+            + q_head * NUM_SEGMENTS_PER_SEQ
+            + segm_idx
+        )
+        tl.store(segm_max_ptr + segm_offset, M)
+        tl.store(segm_expsum_ptr + segm_offset, L)
 
 
 _reduce_segments_repr = make_kernel_repr(
