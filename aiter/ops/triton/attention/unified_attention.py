@@ -63,6 +63,8 @@ except:  # noqa: E722
 
 # Max NUM_SEGMENTS the gluon reduce holds in-thread; larger split counts fall back to the Triton reduce_segments.
 _GLUON_REDUCE_MAX_SEGMENTS = 8
+# BRIEF.md v1 + Amendment1: test lower split setup/merge work at the serving cap.
+_UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -1122,6 +1124,10 @@ def unified_attention(
         segm_tiles = None
         if use_gluon_3d and IS_DEVICE_ARCH_GFX12:
             NUM_SEGMENTS, segm_tiles = _gfx12_split_rebalance(params, TILE_SIZE)
+        # opt-in split row for the measured two-head decode shape, before scratch allocation
+        NUM_SEGMENTS = _gfx1250_primary_decode_split(
+            params, backend, use_gluon_3d, TILE_SIZE, NUM_SEGMENTS
+        )
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -1528,6 +1534,35 @@ def _decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) -
     )
 
 
+def _gfx1250_primary_decode_split(
+    params: _UAParams, backend: str, use_gluon_3d: bool, tile_size: int, num_segments: int
+) -> int:
+    """Apply the opt-in split row only to the measured TP2 full-decode shape: gfx1250 Gluon
+    FP8 Q with 32 query and 4 KV heads whose 3D launch runs the Triton two-head mode."""
+    if not (
+        _UA_PRIMARY_DECODE_SPLIT
+        and DEVICE_ARCH == "gfx1250"
+        and backend == "gluon"
+        and not use_gluon_3d
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.q_dtype == e4m3_dtype
+        and has_unified_attention_config("attn_decode_2h", backend="triton")
+        and _decode_2h_supported(params, tile_size, num_segments)
+    ):
+        return num_segments
+    config = get_unified_attention_config("attn_decode_2h", params, backend="triton")
+    row = config.get("PRIMARY_DECODE_SPLIT")
+    if row is not None and params.num_seqs == row["NUM_SEQS"]:
+        return int(row["NUM_SEGMENTS"])
+    return num_segments
+
+
+# AITER_UA_PRIMARY_DECODE_SPLIT=1 applies the attn_decode_2h row's optional
+# PRIMARY_DECODE_SPLIT (read at import; off by default).
+_UA_PRIMARY_DECODE_SPLIT = os.environ.get("AITER_UA_PRIMARY_DECODE_SPLIT", "0") == "1"
+
+
 def _unified_attention_3d_triton(
     params: _UAParams,
     segm_output,
@@ -1542,9 +1577,11 @@ def _unified_attention_3d_triton(
     ) and _decode_2h_supported(params, TILE_SIZE, NUM_SEGMENTS)
     config = get_unified_attention_config("attn_3d", params, backend="triton")
     if pack_two_kv_heads:
-        config.update(
-            get_unified_attention_config("attn_decode_2h", params, backend="triton")
+        decode_2h = get_unified_attention_config(
+            "attn_decode_2h", params, backend="triton"
         )
+        decode_2h.pop("PRIMARY_DECODE_SPLIT", None)  # wrapper-only split row
+        config.update(decode_2h)
     if params.bidirectional_query_block:
         config["SPLIT_UNMASKED_LOOP"] = False
     config["BLOCK_M"] = max(

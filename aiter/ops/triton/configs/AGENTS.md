@@ -322,6 +322,12 @@ all-decode with multiple segments, GQA 8, head size 64, page = tile = 64,
 even KV-head count, plain NHD fp8 K/V, bf16 or fp8 Q and at most 65535 slots.
 Windows, softcap, ALiBi, qq_bias, bidirectional query blocks and output scale
 use the ordinary mode. gfx1250 opts in; gfx1250-strict intentionally stays off.
+`AITER_UA_PRIMARY_DECODE_SPLIT=1` enables the optional `PRIMARY_DECODE_SPLIT`
+object in the `attn_decode_2h` row (the launch reads the row without it).
+`NUM_SEQS` matches metadata slots, including graph padding. `NUM_SEGMENTS`
+replaces the split before scratch allocation. The wrapper applies it only to
+gfx1250 Gluon FP8 Q, 32 query heads, 4 KV heads and a call the two-head mode
+takes. gfx1250 sets 168 slots to 2 segments. The flag is off by default.
 
 ## Autotune
 

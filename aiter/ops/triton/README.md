@@ -204,6 +204,11 @@ first tries the three-dtype key `DT_<q>_<k>_<v>`, then `DT_<q>_<k>`,
 `DT_<q>_any`, `DT_any_<k>` and `"any"`. See
 [Unified attention](configs/AGENTS.md#unified-attention).
 
+`AITER_UA_PRIMARY_DECODE_SPLIT=1` applies the optional `PRIMARY_DECODE_SPLIT`
+row of gfx1250's `attn_decode_2h` section to Gluon FP8 queries with 32 query
+heads and 4 KV heads. The row matches metadata slots, including graph padding.
+It is off by default.
+
 [`configs/AGENTS.md`](configs/AGENTS.md) has the layout, the file names, the
 loaders, the JSON format and the steps to add a config. To tune a GEMM, use
 the scripts in [`utils/_triton/tuning/`](utils/_triton/tuning/README.md).
