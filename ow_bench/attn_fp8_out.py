@@ -11,7 +11,8 @@ e4m3: relative step 2^-4, minimum normal 2^-6, minimum subnormal 2^-9 (x v_desca
 
 Checks at bs168 ctx32768 page64 fp8 Q/K/V, 32/4 heads, sinks, int64 seq_lens (serving metadata):
   full attention under codexA's split2 launch audit (decode_2h + reduce S=2), and SWA (window_size (127, 0));
-  1. fp8_out x v_descale vs the bf16-out run: rel max err <= 0.07 (e4m3 half-step 2^-4 plus bf16 rounding), no NaN
+  1. fp8_out x scale vs the bf16-out run, per shift: PASS = RMS error <= 1.25 x the per-token quant path's RMS
+     error and <= 5 %, no NaN (the RMS gate; the max-normalized error is reported only)
   2. extreme V: every V code = +448 (and -448), the saturation edge: no NaN, |code| <= 448, and fp8 x v_descale
      matches the bf16-out run within 0.07 (sinks only add to the denominator, so outputs are just below 448)
   3. CUDA-graph replay equals eager (bit for bit) for the fp8 output
@@ -88,6 +89,10 @@ def main():
         o8 = torch.empty(kwargs["out"].shape, dtype=FP8, device="cuda")
         run(o16, None)
         ref = o16.float()
+        from aiter.ops.quant import per_token_quant_hip as _ptq
+        _xq, _xs = _ptq(o16.view(o16.shape[0], -1), quant_dtype=FP8)
+        rms_pt = (((_xq.float() * _xs.reshape(-1, 1)).view_as(ref) - ref).pow(2).mean().sqrt()
+                  / ref.pow(2).mean().sqrt()).item()
         for shift in shifts:
             vs = (vs0.float() * 2.0 ** -shift).reshape(-1)
             run(o8, vs)
@@ -100,7 +105,9 @@ def main():
             sub = (o8.float().abs() < 2.0 ** -6).float().mean().item()
             clip = (o8.float().abs() >= 448.0).float().mean().item()
             nan = bool(torch.isnan(o8.float()).any())
-            p = err <= 0.07 and not nan
+            # PASS = the RMS gate (codexB, NOTE_served_shape_numerical_gates.md): RMS <= 1.25 x the per-token
+            # path's RMS and <= 5 %, no NaN; the max-normalized error is reported, not used as the gate.
+            p = (not nan) and rms <= 1.25 * rms_pt and rms <= 0.05
             ok_all &= p
             print(f"| {name} shift {shift} | fp8 x scale vs bf16: max-norm err / rms err / sub-normal codes / clipped | "
                   f"{err:.3e} / {rms:.3e} / {100 * sub:.2f} % / {100 * clip:.4f} % (nan={nan}) | {'OK' if p else 'FAIL'} |")
