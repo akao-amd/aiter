@@ -33,7 +33,7 @@ PRODUCTION = (
     "aiter/ops/triton/attention/unified_attention.py",
     "aiter/ops/triton/_triton_kernels/attention/unified_attention.py",
     "aiter/ops/triton/_gluon_kernels/gfx1250/attention/unified_attention_reduce.py",
-    "aiter/ops/triton/_gluon_kernels/gfx1250/attention/unified_attention_decode_2h.py",
+    "aiter/ops/triton/_gluon_kernels/gfx1250/attention/unified_attention_2d.py",
     "aiter/ops/triton/configs/gfx1250/gluon/attention/unified_attention/DEFAULT.json",
     "aiter/ops/triton/configs/gfx1250/triton/attention/unified_attention/DEFAULT.json",
 )
