@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "PACKED_BF16_STORE",
     ],
 )
 
@@ -962,6 +963,16 @@ def _sparse_wmma_rows(x, w, scales, acc, second):
     return gl.convert_layout(result, parent, assert_trivial=True)
 
 
+@gluon.jit
+def _pack_bf16x2(out):
+    # Preserve two adjacent BF16 encodings in one dword register.
+    BM: gl.constexpr = out.shape[0]
+    BN: gl.constexpr = out.shape[1]
+    bits = out.to(gl.uint16, bitcast=True).to(gl.uint32)
+    lo, hi = bits.reshape(BM, BN // 2, 2).split()
+    return lo | (hi << 16)
+
+
 @gluon.jit(
     launch_metadata=matmul_launch_metadata,
     do_not_specialize=["num_tokens"],
@@ -1039,6 +1050,7 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    PACKED_BF16_STORE: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1901,12 +1913,33 @@ def _moe_gemm_a8w4_decode(
                 packed, Y.to(gl.pointer_type(gl.uint32)), offs_y, mask=mask_y
             )
         else:
-            OUT_LAYOUT: gl.constexpr = out.type.layout
-            in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, OUT_LAYOUT))
-            in_n = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, OUT_LAYOUT))
-            mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[None, :]
-            offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
-            gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
+            if PACKED_BF16_STORE:
+                gl.static_assert(not APPLY_SWIGLU and not HAS_MX_OUT and not EP_SCATTER)
+                gl.static_assert(Y.dtype.element_ty == gl.bfloat16)
+                gl.static_assert(stride_y_n == 1 and stride_y_m % 2 == 0)
+                gl.static_assert(OUT_BLOCK_N % 2 == 0)
+                packed = _pack_bf16x2(out)
+                PACKED_LAYOUT: gl.constexpr = packed.type.layout
+                in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, PACKED_LAYOUT))
+                in_n = gl.arange(
+                    0, OUT_BLOCK_N // 2, layout=gl.SliceLayout(0, PACKED_LAYOUT)
+                )
+                mask_y = ((tile_m + in_m) < M)[:, None] & (
+                    (tile_n // 2 + in_n) < yN // 2
+                )[None, :]
+                offs_y = in_m[:, None] * (stride_y_m // 2) + in_n[None, :]
+                gl.amd.gfx1250.buffer_store(
+                    packed, Y.to(gl.pointer_type(gl.uint32)), offs_y, mask=mask_y
+                )
+            else:
+                OUT_LAYOUT: gl.constexpr = out.type.layout
+                in_m = gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, OUT_LAYOUT))
+                in_n = gl.arange(0, OUT_BLOCK_N, layout=gl.SliceLayout(0, OUT_LAYOUT))
+                mask_y = ((tile_m + in_m) < M)[:, None] & ((tile_n + in_n) < yN)[
+                    None, :
+                ]
+                offs_y = in_m[:, None] * stride_y_m + in_n[None, :] * stride_y_n
+                gl.amd.gfx1250.buffer_store(out, Y, offs_y, mask=mask_y)
 
 
 def _gather_idx_dtype(gather_indx):

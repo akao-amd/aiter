@@ -39,6 +39,9 @@ _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") 
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
+_GPT_OSS_FC2_PACKED_BF16_STORE = (
+    os.environ.get("AITER_GPT_OSS_FC2_PACKED_BF16_STORE", "0") == "1"
+)
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -640,6 +643,41 @@ def moe_gemm_a8w4(
     )
     # The last compute CTA fills the omitted tile's zero FP8 output.
     # Keep N and the output allocation at their physical padded widths.
+    packed_bf16_store = (
+        _GPT_OSS_FC2_PACKED_BF16_STORE
+        and use_gluon
+        and get_arch() == "gfx1250"
+        and block_m == 16
+        and row_tile_factor == 1
+        and M == 672
+        and N == 2880
+        and K == 1536
+        and not apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["num_ctas"] == 1
+        and config["persistent_iters"] == 1
+        and config["split_k"] == 1
+        and config["block_m"] == 16
+        and config["block_n"] == 256
+        and config["block_k"] == 256
+        and config["num_buffers"] == 2
+        and config["num_warps"] == 4
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and not x_has_mx
+        and x.dtype == torch.float8_e4m3fn
+        and y_ptr.dtype == torch.bfloat16
+        and stride_y_n == 1
+        and stride_y_m == 2880
+        and y_ptr.data_ptr() % 4 == 0
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+        and x_static_scale is not None
+        and quant_static_scale is None
+    )
     # pid grid
     weight_k_limit = 0
     if (
@@ -821,6 +859,7 @@ def moe_gemm_a8w4(
             ),
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
+            PACKED_BF16_STORE=packed_bf16_store,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
