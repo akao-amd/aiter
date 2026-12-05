@@ -18,6 +18,68 @@ from pathlib import Path
 from unittest.mock import patch
 
 
+class LaunchAudit:
+    """Validate the actual decode launch, including positional constexprs.
+
+    Host callbacks run during eager/capture setup; event timing measures only
+    graph replay. No tensor contents or addresses are recorded.
+    """
+
+    fields = {
+        "block_n": "BLOCK_N",
+        "block_k": "BLOCK_K",
+        "num_buffers": "NUM_BUFFERS",
+        "num_warps": "num_warps",
+        "waves_per_eu": "waves_per_eu",
+    }
+
+    def __init__(self, kernel, expected):
+        self.kernel = kernel
+        self.expected = {field: expected[field] for field in self.fields}
+        self.launches = 0
+        self.observed = []
+
+    def __getitem__(self, grid):
+        launch = self.kernel[grid]
+
+        def checked(*args, **kwargs):
+            bound = dict(zip(self.kernel.arg_names, args))
+            bound.update(kwargs)
+            actual = {field: bound[name] for field, name in self.fields.items()}
+            self.launches += 1
+            if actual not in self.observed:
+                self.observed.append(actual)
+            assert (
+                actual == self.expected
+            ), f"Decode launch override mismatch: expected {self.expected}, got {actual}"
+            assert bound["N"] == 2880 and bound["K"] == 1536
+            assert bound["BLOCK_M"] == 16 and not bound["APPLY_SWIGLU"]
+            return launch(*args, **kwargs)
+
+        return checked
+
+    def summary(self):
+        assert self.launches > 0, "No audited FC2 decode launch occurred"
+        return dict(launches=self.launches, observed_configs=self.observed)
+
+
+def override_config(stock_config, candidate):
+    """Temporary shape-specific override; production tables are unchanged."""
+
+    def get_config(*pos, **kw):
+        config = dict(stock_config(*pos, **kw))
+        n = pos[1] if len(pos) > 1 else kw["n"]
+        k = pos[2] if len(pos) > 2 else kw["k"]
+        if (n, k) == (2880, 1536):
+            config.update(candidate)
+            config["num_buffers"] = min(
+                config["num_buffers"], 1536 // config["block_k"]
+            )
+        return config
+
+    return get_config
+
+
 def candidates(args):
     """Build the requested launch grid; reject tiles above the LDS estimate."""
     result = []
@@ -226,15 +288,19 @@ def main():
             out.fill_(float("nan"))
         graph.replay()
         torch.cuda.synchronize()
-        for bank in range(args.pool):
-            expected = stock_banks[pattern][bank][int(scatter_output)]
-            torch.testing.assert_close(
-                outputs[bank].float(), expected.float(), rtol=0.02, atol=0.02
-            )
-            if args.require_exact:
-                assert torch.equal(
-                    outputs[bank].view(torch.uint8), expected.view(torch.uint8)
+
+        def check_outputs():
+            for idx, out in enumerate(outputs):
+                expected = stock_banks[pattern][idx % args.pool][int(scatter_output)]
+                torch.testing.assert_close(
+                    out.float(), expected.float(), rtol=0.02, atol=0.02
                 )
+                if args.require_exact:
+                    assert torch.equal(
+                        out.view(torch.uint8), expected.view(torch.uint8)
+                    )
+
+        check_outputs()
         for _ in range(3):
             graph.replay()
         torch.cuda.synchronize()
@@ -248,6 +314,7 @@ def main():
             end.record()
             end.synchronize()
             values.append(start.elapsed_time(end) * 1000 / args.graph_calls)
+        check_outputs()
         return dict(median_us=sorted(values)[len(values) // 2], samples_us=values)
 
     def time_pair():
@@ -263,18 +330,6 @@ def main():
         first = timings[args.timing_patterns[0]]
         return dict(first, timing_patterns=timings)
 
-    def configured(candidate):
-        def get_config(*pos, **kw):
-            config = stock_config(*pos, **kw)
-            if pos[1:3] == (2880, 1536):
-                config.update(candidate)
-                config["num_buffers"] = min(
-                    config["num_buffers"], 1536 // config["block_k"]
-                )
-            return config
-
-        return get_config
-
     def save(record):
         with args.output.open("a") as output:
             output.write(json.dumps(record) + "\n")
@@ -288,13 +343,34 @@ def main():
         pool=args.pool,
         torch=torch.__version__,
         triton=triton.__version__,
-        config=stock_config(args.batch * 4, 2880, 1536, next(iter(cases.values()))[2]),
+        baseline_config=stock_config(
+            args.batch * 4, 2880, 1536, next(iter(cases.values()))[2]
+        ),
     )
-    save(dict(common, kind="baseline_before", **time_pair()))
+    kernel = mod._moe_gemm_a8w4_decode_gluon
+    baseline_audit = LaunchAudit(kernel, common["baseline_config"])
+    with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", baseline_audit):
+        timing = time_pair()
+    save(
+        dict(
+            common,
+            kind="baseline_before",
+            launch_audit=baseline_audit.summary(),
+            **timing,
+        )
+    )
     for candidate in grid:
         record = dict(common, candidate=candidate, kind="candidate")
+        get_config = override_config(stock_config, candidate)
+        effective = get_config(
+            args.batch * 4, 2880, 1536, next(iter(cases.values()))[2]
+        )
+        audit = LaunchAudit(kernel, effective)
+        record["effective_config"] = effective
         try:
-            with patch.object(mod, "get_kernel_config_gluon", configured(candidate)):
+            with patch.object(mod, "get_kernel_config_gluon", get_config), patch.object(
+                mod, "_moe_gemm_a8w4_decode_gluon", audit
+            ):
                 errors = []
                 for name, case in cases.items():
                     for idx, scatter in enumerate((False, True)):
@@ -319,10 +395,24 @@ def main():
                             )
                         )
                 record.update(status="pass", errors=errors, **time_pair())
+                record["launch_audit"] = audit.summary()
         except Exception as error:
             record.update(status="fail", error=str(error)[:4000])
+            record["launch_audit"] = dict(
+                launches=audit.launches, observed_configs=audit.observed
+            )
         save(record)
-    save(dict(common, kind="baseline_after", **time_pair()))
+    baseline_audit = LaunchAudit(kernel, common["baseline_config"])
+    with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", baseline_audit):
+        timing = time_pair()
+    save(
+        dict(
+            common,
+            kind="baseline_after",
+            launch_audit=baseline_audit.summary(),
+            **timing,
+        )
+    )
 
 
 if __name__ == "__main__":
