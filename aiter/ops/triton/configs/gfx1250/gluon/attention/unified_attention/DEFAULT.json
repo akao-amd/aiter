@@ -692,7 +692,10 @@
     }
   },
   "reduce": {
-    "waves_per_eu": 2
+    "waves_per_eu": 2,
+    "TILED_HEADS": 8,
+    "TILED_NUM_WARPS": 2,
+    "TILED_MAX_SEGMENTS": 16
   },
   "kv_split": {
     "D_LEQ_64.SHUF.DT_any_fp8.BS_GEQ_256": {

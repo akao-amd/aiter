@@ -64,6 +64,8 @@ except:  # noqa: E722
 
 # Max NUM_SEGMENTS the gluon reduce holds in-thread; larger split counts fall back to the Triton reduce_segments.
 _GLUON_REDUCE_MAX_SEGMENTS = 8
+# BRIEF.md v1: experimental head tiles for the gpt-oss TP2 decode shape.
+_UA_TILED_REDUCE = os.environ.get("AITER_UA_TILED_REDUCE", "0") == "1"
 # gfx1250, short queries (speculative-decode verify, q_len = 1 + num_spec): the 3D
 # split-KV kernel beats the 2D one while the batch has at most this many query rows
 # (tokens * query heads) per CU; past that the 2D grid fills the GPU.
@@ -970,6 +972,25 @@ def is_3d_gluon_available(params: _UAParams, backend: str):
     return use_gluon and use_gluon_arch
 
 
+def _gfx1250_tiled_reduce_enabled(params: _UAParams, backend: str):
+    return (
+        _UA_TILED_REDUCE
+        and DEVICE_ARCH == "gfx1250"
+        and backend == "gluon"
+        and params.all_decode
+        and not params.shuffled_kv_cache
+        and params.head_size == params.head_size_v == 64
+        and params.block_size == 64
+        and params.num_query_heads == 32
+        and params.num_kv_heads == 4
+        and params.num_queries_per_kv == 8
+        and params.q_dtype
+        == params.kv_cache_dtype
+        == params.v_cache_dtype
+        == e4m3_dtype
+    )
+
+
 def is_reduce_gluon_available(params: _UAParams, NUM_SEGMENTS, backend: str):
     use_gluon = backend == "gluon" and _is_gluon_available()
 
@@ -979,10 +1000,14 @@ def is_reduce_gluon_available(params: _UAParams, NUM_SEGMENTS, backend: str):
     # arch-specific gates
     use_gluon_arch = False
     if DEVICE_ARCH in ("gfx1250", "gfx1250-strict"):
+        max_segments = _GLUON_REDUCE_MAX_SEGMENTS
+        if _gfx1250_tiled_reduce_enabled(params, backend):
+            config = get_unified_attention_config("reduce", params, backend="gluon")
+            max_segments = config["TILED_MAX_SEGMENTS"]
         use_gluon_arch = (
             _reduce_segments_kernel_gfx1250 is not None
             and params.all_decode
-            and NUM_SEGMENTS <= _GLUON_REDUCE_MAX_SEGMENTS
+            and NUM_SEGMENTS <= max_segments
             and head_size_padded % 32 == 0
             and params.num_query_heads % gluon_num_warps == 0
             and params.head_size_v == params.head_size
@@ -1709,11 +1734,29 @@ def _reduce_segments_gfx1250(
     TILE_SIZE,
     segm_tiles=None,
 ):
+    # BRIEF.md v1: AITER_UA_TILED_REDUCE=1 reads head tile, warps and segment
+    # cap from gfx1250 Gluon reduce.TILED_*; otherwise use the original merge.
     head_size_padded = triton.next_power_of_2(params.head_size)
     gluon_num_warps = 8 if params.num_query_heads % 8 == 0 else 4
     config = get_unified_attention_config("reduce", params, backend="gluon")
+    head_tiled = _gfx1250_tiled_reduce_enabled(params, "gluon")
+    tiled_heads = config.pop("TILED_HEADS", None)
+    tiled_warps = config.pop("TILED_NUM_WARPS", None)
+    config.pop("TILED_MAX_SEGMENTS", None)
+    heads = params.num_query_heads
+    if head_tiled:
+        heads = tiled_heads
+        gluon_num_warps = tiled_warps
+        assert heads and heads & (heads - 1) == 0
+        assert params.num_query_heads % heads == 0
+        assert gluon_num_warps in (1, 2, 4, 8) and heads % gluon_num_warps == 0
 
-    _reduce_segments_kernel_gfx1250[(params.num_tokens,)](
+    grid = (
+        (params.num_tokens, params.num_query_heads // heads)
+        if head_tiled
+        else (params.num_tokens,)
+    )
+    _reduce_segments_kernel_gfx1250[grid](
         output_ptr=params.out,
         segm_output_ptr=segm_output,
         segm_max_ptr=segm_max,
@@ -1724,7 +1767,7 @@ def _reduce_segments_gfx1250(
         segm_tiles_ptr=segm_tiles,
         output_stride_0=params.out.stride(0),
         output_stride_1=params.out.stride(1),
-        H=params.num_query_heads,
+        H=heads,
         S=NUM_SEGMENTS,
         D=params.head_size,
         D_PAD=head_size_padded,
@@ -1733,6 +1776,7 @@ def _reduce_segments_gfx1250(
         FP8_MIN=torch.finfo(e4m3_dtype).min,
         FP8_MAX=torch.finfo(e4m3_dtype).max,
         NUM_WARPS=gluon_num_warps,
+        HEAD_TILED=head_tiled,
         num_warps=gluon_num_warps,
         **config,
         enable_fp_fusion=True,

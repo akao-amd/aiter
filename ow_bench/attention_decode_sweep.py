@@ -19,7 +19,12 @@ import triton
 
 def candidates(preset):
     rows = [{"name": "baseline", "producer": "default"}]
-    if preset == "coarse":
+    if preset == "reduce":
+        for heads in (4, 8, 16):
+            for warps in (1, 2, 4):
+                rows.append({"name": f"reduce-h{heads}-nw{warps}", "producer": "default",
+                             "tiled": True, "reduce_heads": heads, "reduce_warps": warps})
+    elif preset == "coarse":
         for segments in (2, 4, 8, 16):
             rows.append({"name": f"2h-s{segments}", "producer": "2h", "segments": segments})
         for stages in (1, 2, 4):
@@ -56,13 +61,17 @@ def steer(ua, row, observed):
                                    ("waves", "waves_per_eu")):
                 if source in row:
                     selected[target] = row[source]
+        if op == "reduce" and backend == "gluon" and row.get("tiled"):
+            selected["TILED_HEADS"] = row["reduce_heads"]
+            selected["TILED_NUM_WARPS"] = row["reduce_warps"]
         observed[f"{backend}:{op}"] = selected.copy()
         return selected
 
     producers = tuple((section, enabled and row["producer"] != "3d", supported, launch)
                       for section, enabled, supported, launch in ua._TRITON_SPLIT_DECODE_PRODUCERS)
     with patch.object(ua, "get_unified_attention_config", config), \
-            patch.object(ua, "_TRITON_SPLIT_DECODE_PRODUCERS", producers):
+            patch.object(ua, "_TRITON_SPLIT_DECODE_PRODUCERS", producers), \
+            patch.object(ua, "_UA_TILED_REDUCE", row.get("tiled", False), create=True):
         yield
 
 
@@ -77,12 +86,12 @@ def make_case(batch, context, fp8, *, edges=False, use_sinks=True, seed=1205):
     v = torch.empty_like(k)
     for begin in range(0, total_pages, 2048):
         end = min(total_pages, begin + 2048)
-        k[begin:end] = (torch.randn(k[begin:end].shape, device=device) * 16).to(fp8)
-        v[begin:end] = (torch.randn(v[begin:end].shape, device=device) * 16).to(fp8)
+        k[begin:end] = (torch.randn(k[begin:end].shape, dtype=torch.float32, device=device) * 16).to(fp8)
+        v[begin:end] = (torch.randn(v[begin:end].shape, dtype=torch.float32, device=device) * 16).to(fp8)
     q_storage = torch.empty((batch, 2 if edges else 1, heads, head_dim),
                             dtype=fp8, device=device)
     q = q_storage[:, 0]
-    q.copy_((torch.randn(q.shape, device=device) * 16).to(fp8))
+    q.copy_((torch.randn(q.shape, dtype=torch.float32, device=device) * 16).to(fp8))
     lengths = [context] * batch
     if edges:
         lengths = [context, 65, 64, 1, 129, 128, 7, min(context, 1024)][:batch]
@@ -168,7 +177,7 @@ def graph_correctness(ua, row, fp8, ref_paged_attn):
     with steer(ua, row, observed):
         ua.unified_attention(**kwargs)
         check(kwargs["out"], reference(kwargs, lengths, ref_paged_attn))
-        graph, buffers = capture(lambda: ua.unified_attention(**kwargs), 3)
+        graph, buffers = capture(lambda call_kwargs=kwargs: ua.unified_attention(**call_kwargs), 3)
         for length1, length2 in ((64, 65), (65, 64)):
             lengths[1], lengths[2] = length1, length2
             kwargs["seqused_k"][1] = length1
@@ -185,7 +194,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--points", nargs="+", choices=["tp2-32k", "tp2-128k"],
                         default=["tp2-32k", "tp2-128k"])
-    parser.add_argument("--preset", choices=["coarse", "fine"], default="coarse")
+    parser.add_argument("--preset", choices=["coarse", "fine", "reduce"], default="coarse")
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--inner", type=int, default=10)
@@ -236,14 +245,14 @@ def main():
                     ua.unified_attention(**kwargs)
                     correctness = check(kwargs["out"], ref)
                     baseline_diff = check(kwargs["out"], baseline_out)
-                    graph, buffers = capture(lambda: ua.unified_attention(**kwargs), args.warmup)
+                    graph, buffers = capture(lambda call_kwargs=kwargs: ua.unified_attention(**call_kwargs), args.warmup)
                     full = time_graph(graph, args.repeats, args.inner)
                     graph.replay()
                     check(kwargs["out"], ref)
                     del graph, buffers
                     if observed.get("triton:kv_split", {}).get("NUM_SEGMENTS", 1) > 1:
                         producer_graph, buffers = capture(
-                            lambda: ua.unified_attention(**kwargs, skip_reduce=True), args.warmup)
+                            lambda call_kwargs=kwargs: ua.unified_attention(**call_kwargs, skip_reduce=True), args.warmup)
                         producer = time_graph(producer_graph, args.repeats, args.inner)
                         del producer_graph, buffers
                     else:
