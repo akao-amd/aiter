@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "FC1_WEIGHT_STREAM",
     ],
 )
 
@@ -1039,6 +1040,7 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    FC1_WEIGHT_STREAM: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1369,11 +1371,19 @@ def _moe_gemm_a8w4_decode(
     read_idx = 0
     write_idx = 0
     for _ in gl.static_range(NUM_BUFFERS - 1):
-        gl.amd.gfx1250.tdm.async_load(
-            w_desc,
-            [off_w_n, 0],
-            w_buffer.index(write_idx % NUM_BUFFERS),
-        )
+        if FC1_WEIGHT_STREAM:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+                cache_modifier=".cs",
+            )
+        else:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+            )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
                 x_desc,
@@ -1439,11 +1449,19 @@ def _moe_gemm_a8w4_decode(
     if NUM_BUFFERS == 1:
         num_k_iter -= 1
 
-        gl.amd.gfx1250.tdm.async_load(
-            w_desc,
-            [off_w_n, 0],
-            w_buffer.index(write_idx % NUM_BUFFERS),
-        )
+        if FC1_WEIGHT_STREAM:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+                cache_modifier=".cs",
+            )
+        else:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+            )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
                 x_desc,
@@ -1544,11 +1562,19 @@ def _moe_gemm_a8w4_decode(
             )
 
     for k in range(num_k_iter - (NUM_BUFFERS - 1)):
-        gl.amd.gfx1250.tdm.async_load(
-            w_desc,
-            [off_w_n, 0],
-            w_buffer.index(write_idx % NUM_BUFFERS),
-        )
+        if FC1_WEIGHT_STREAM:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+                cache_modifier=".cs",
+            )
+        else:
+            gl.amd.gfx1250.tdm.async_load(
+                w_desc,
+                [off_w_n, 0],
+                w_buffer.index(write_idx % NUM_BUFFERS),
+            )
         if GatherIndx is None:
             gl.amd.gfx1250.tdm.async_load(
                 x_desc,
