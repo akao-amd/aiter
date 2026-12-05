@@ -1196,6 +1196,12 @@ def _moe_gemm_a8w4_decode(
         )
 
     DOT_LAYOUT_X: gl.constexpr = gl.DotOperandLayout(0, WMMA_LAYOUT, k_width=16)
+    if GATHER_STATIC_FP8:
+        INPUT_LOAD_LAYOUT: gl.constexpr = gl.BlockedLayout(
+            [1, 8], [4, 8], [num_warps, 1], [1, 0]
+        )
+    else:
+        INPUT_LOAD_LAYOUT: gl.constexpr = DOT_LAYOUT_X
     DOT_LAYOUT_W: gl.constexpr = gl.DotOperandLayout(1, WMMA_LAYOUT_PACKED, k_width=16)
     DOT_LAYOUT_W_SCALES: gl.constexpr = gl.amd.gfx1250.get_wmma_scale_layout(
         DOT_LAYOUT_W, [BLOCK_N, MX_SCALE_BLOCK_K]
@@ -1422,11 +1428,12 @@ def _moe_gemm_a8w4_decode(
         gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * NUM_TDM_OPS)
         if is_x_microscaled and not X_SCALE_TDM and NUM_BUFFERS > 1:
             async_copy.wait_group(NUM_BUFFERS - 1)
-        cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+        cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=INPUT_LOAD_LAYOUT)
         if GATHER_STATIC_FP8:
             cur_x = _compute_static_fp8_quant(
                 cur_x, gl.load(X_static_scale), RECIPROCAL_SCALE=True
             )
+            cur_x = gl.convert_layout(cur_x, DOT_LAYOUT_X)
         w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
         if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
             w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
@@ -1531,11 +1538,12 @@ def _moe_gemm_a8w4_decode(
         gl.amd.gfx1250.tdm.async_wait((NUM_BUFFERS - 1) * NUM_TDM_OPS)
         if is_x_microscaled and not X_SCALE_TDM and NUM_BUFFERS > 1:
             async_copy.wait_group(NUM_BUFFERS - 1)
-        cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+        cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=INPUT_LOAD_LAYOUT)
         if GATHER_STATIC_FP8:
             cur_x = _compute_static_fp8_quant(
                 cur_x, gl.load(X_static_scale), RECIPROCAL_SCALE=True
             )
+            cur_x = gl.convert_layout(cur_x, DOT_LAYOUT_X)
         w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
         if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
             w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
@@ -1606,11 +1614,12 @@ def _moe_gemm_a8w4_decode(
         if is_x_microscaled and not X_SCALE_TDM:
             async_copy.wait_group(NUM_BUFFERS - 2 - k_ep)
 
-        cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=DOT_LAYOUT_X)
+        cur_x = x_buffer.index(read_idx % NUM_BUFFERS).load(layout=INPUT_LOAD_LAYOUT)
         if GATHER_STATIC_FP8:
             cur_x = _compute_static_fp8_quant(
                 cur_x, gl.load(X_static_scale), RECIPROCAL_SCALE=True
             )
+            cur_x = gl.convert_layout(cur_x, DOT_LAYOUT_X)
         w_scales_buffer_slice = w_scales_buffer.index(read_idx % NUM_BUFFERS)
         if SWIZZLE_MX_SCALE == "GFX1250_SCALE":
             w_scales_buffer_slice = unswizzle_mx_scale_gfx1250(
