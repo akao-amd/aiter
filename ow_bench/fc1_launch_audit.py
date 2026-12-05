@@ -15,12 +15,17 @@ class LaunchAudit:
         "waves_per_eu": "waves_per_eu",
         "row_tile_factor": "ROW_TILE_FACTOR",
         "sparse_row_wmma": "SPARSE_ROW_WMMA",
+        "sparse_row_epilogue": "SPARSE_ROW_EPILOGUE",
     }
 
     def __init__(self, kernel, expected):
         self.kernel = kernel
         self.expected = {
-            key: expected.get(key, False) if key == "sparse_row_wmma" else expected[key]
+            key: (
+                expected.get(key, False)
+                if key.startswith("sparse_row_")
+                else expected[key]
+            )
             for key in self.fields
         }
         self.launches = 0
