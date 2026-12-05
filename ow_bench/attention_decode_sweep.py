@@ -236,7 +236,9 @@ def main():
             batch, context = shapes[point]
             kwargs, lengths = make_case(batch, context, e4m3_dtype)
             ref = reference(kwargs, lengths, ref_paged_attn)
-            ua.unified_attention(**kwargs)
+            # BRIEF.md v1: the stock output reference must ignore the import-time flag.
+            with steer(ua, candidates(args.preset)[0], {}):
+                ua.unified_attention(**kwargs)
             check(kwargs["out"], ref)
             baseline_out = kwargs["out"].clone()
             for row in rows:
