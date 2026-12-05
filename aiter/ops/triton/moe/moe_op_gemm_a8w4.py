@@ -39,6 +39,7 @@ _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") 
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
+_GPT_OSS_FC2_LOW_BUFFER = os.environ.get("AITER_GPT_OSS_FC2_LOW_BUFFER", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -342,6 +343,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     }
     if "up_row_tiles" in cfg:
         ret["up_row_tiles"] = cfg["up_row_tiles"]
+    if "low_buffer_tiles" in cfg:
+        ret["low_buffer_tiles"] = dict(cfg["low_buffer_tiles"])
     return ret
 
 
@@ -487,6 +490,36 @@ def moe_gemm_a8w4(
         reduction_n_matmul = 1
         apply_swiglu_reduction = False
         reduction_n_reduction = 1
+    # REQ22 measured lower gross energy with this c168 TP2 down-projection row.
+    if (
+        _GPT_OSS_FC2_LOW_BUFFER
+        and use_gluon
+        and get_arch() == "gfx1250"
+        and block_m == 16
+        and M == 672
+        and N == 2880
+        and K == 1536
+        and not apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["num_ctas"] == 1
+        and config["persistent_iters"] == 1
+        and config["split_k"] == 1
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and not x_has_mx
+        and x.dtype == torch.float8_e4m3fn
+        and out_dtype == torch.bfloat16
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+        and x_static_scale is not None
+        and quant_static_scale is None
+        and "low_buffer_tiles" in config
+    ):
+        config = dict(config)
+        config.update(config.pop("low_buffer_tiles"))
     # Pair BM16 routing blocks only for the measured c168 TP2 up projection.
     row_tile_factor = 1
     if (

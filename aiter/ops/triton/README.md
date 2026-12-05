@@ -218,6 +218,13 @@ They write the tuned files into `configs/`.
 
 ### Config-aware kernel names in traces
 
+`AITER_GPT_OSS_FC2_LOW_BUFFER=1` selects the optional `low_buffer_tiles`
+MOE config row for gfx1250 Gluon FP8-to-BF16 down projection with
+M=672, N=2880, K=1536, 128 experts and top4. It requires preshuffled
+weights and static activation scales. It is off by default. Gather,
+expert-parallel scatter, MX scales, split-K and other shapes keep their
+existing configs. The row changes buffers and warps; arithmetic is unchanged.
+
 `make_kernel_repr` puts the config values in the kernel name. Then each trace
 row shows the config that the kernel used.
 
