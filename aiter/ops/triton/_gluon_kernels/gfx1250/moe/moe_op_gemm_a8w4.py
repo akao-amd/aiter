@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "WEIGHT_LDS_PADDING",
     ],
 )
 
@@ -1039,12 +1040,17 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    WEIGHT_LDS_PADDING: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
     if WEIGHT_K_LIMIT:
         gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)
+    if WEIGHT_LDS_PADDING:
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and ROW_TILE_FACTOR == 1)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and BLOCK_K == 256)
+        gl.static_assert(NUM_BUFFERS == 2 and num_warps == 4)
     if SPARSE_ROW_WMMA:
         gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
         gl.static_assert(num_warps == 4 and APPLY_SWIGLU)
@@ -1186,9 +1192,14 @@ def _moe_gemm_a8w4_decode(
     )
 
     if PRESHUFFLED:
-        SHARED_LAYOUT_W: gl.constexpr = gl.SwizzledSharedLayout(
-            vec=1, per_phase=1, max_phase=1, order=[1, 0]
-        )
+        if WEIGHT_LDS_PADDING:
+            SHARED_LAYOUT_W: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+                [[256, 64]], [PACKED_BLOCK_N_W, PACKED_BLOCK_K_W], [1, 0]
+            )
+        else:
+            SHARED_LAYOUT_W: gl.constexpr = gl.SwizzledSharedLayout(
+                vec=1, per_phase=1, max_phase=1, order=[1, 0]
+            )
     elif BLOCK_K <= 256:
         SHARED_LAYOUT_W: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
             [[256, 16]], [BLOCK_N, PACKED_BLOCK_K_W], [1, 0]
