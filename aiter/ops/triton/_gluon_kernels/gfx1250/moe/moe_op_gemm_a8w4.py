@@ -34,7 +34,8 @@ _moe_gemm_a8w4_prefill_repr = make_kernel_repr(
 
 _moe_gemm_a8w4_decode_repr = make_kernel_repr(
     "_moe_gemm_a8w4_decode",
-    _MOE_GEMM_A8W4_REPR_KEYS + ["ROW_TILE_FACTOR", "SPARSE_ROW_WMMA"],
+    _MOE_GEMM_A8W4_REPR_KEYS
+    + ["ROW_TILE_FACTOR", "SPARSE_ROW_WMMA", "SPARSE_ROW_EPILOGUE"],
 )
 
 # The persistent decode kernel has no EP_SCATTER epilogue (its writeback sits
@@ -896,6 +897,33 @@ def _moe_gemm_a8w4_decode_persistent(
 
 
 @gluon.jit
+def _sparse_fc1_epilogue(
+    acc, xscale, bias, quant_scale, alpha, limit, ADD_RESIDUAL: gl.constexpr, second
+):
+    # Keep the normal scalar, bias, activation and quant order for valid rows.
+    BN: gl.constexpr = acc.shape[1]
+    parent: gl.constexpr = acc.type.layout
+    a0, a1 = acc.reshape(2, 16, BN).permute(1, 2, 0).split()
+    a0 = gl.convert_layout(a0, parent, assert_trivial=True)
+    a1 = gl.convert_layout(a1, parent, assert_trivial=True)
+    a0 = a0 * xscale
+    if bias is not None:
+        a0 = a0 + bias[None, :]
+    out0 = _compute_static_fp8_quant(
+        _swiglu(a0, alpha, limit, ADD_RESIDUAL), quant_scale
+    )
+    out1 = gl.full((16, BN // 2), 0, gl.float8e4nv, out0.type.layout)
+    if second:
+        a1 = a1 * xscale
+        if bias is not None:
+            a1 = a1 + bias[None, :]
+        out1 = _compute_static_fp8_quant(
+            _swiglu(a1, alpha, limit, ADD_RESIDUAL), quant_scale
+        )
+    return gl.join(out0, out1).permute(2, 0, 1).reshape(32, BN // 2)
+
+
+@gluon.jit
 def _sparse_wmma_rows(x, w, scales, acc, second):
     # Split the paired tile in registers; the upper half needs valid rows.
     BN: gl.constexpr = acc.shape[1]
@@ -988,6 +1016,7 @@ def _moe_gemm_a8w4_decode(
     Y_ROWS=0,
     ROW_TILE_FACTOR: gl.constexpr = 1,
     SPARSE_ROW_WMMA: gl.constexpr = False,
+    SPARSE_ROW_EPILOGUE: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1644,66 +1673,91 @@ def _moe_gemm_a8w4_decode(
                 cur_x, 0, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
 
-    # scalar fp8 scale
-    if X_static_scale is not None:
-        acc = acc * gl.load(X_static_scale)
-
-    if B is not None:
-        gl.amd.gfx1250.tdm.async_wait(0)
-        bias = bias_buffer.reshape((BLOCK_N,)).load(
-            layout=gl.SliceLayout(0, WMMA_LAYOUT)
-        )
-        acc = acc + bias[None, :]
-
-    if APPLY_SWIGLU:
-        out = _swiglu(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
-        tl.static_assert(
-            out.shape[1] == OUT_BLOCK_N,
-            f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
+    if SPARSE_ROW_EPILOGUE:
+        gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
+        gl.static_assert(num_warps == 4 and APPLY_SWIGLU)
+        gl.static_assert(not is_x_microscaled and GatherIndx is None)
+        gl.static_assert(X_static_scale is not None and Quant_static_scale is not None)
+        gl.static_assert(Gammas is None and not HAS_MX_OUT)
+        bias = None
+        if B is not None:
+            gl.amd.gfx1250.tdm.async_wait(0)
+            bias = bias_buffer.reshape((BLOCK_N,)).load(
+                layout=gl.SliceLayout(0, WMMA_LAYOUT)
+            )
+        out = _sparse_fc1_epilogue(
+            acc,
+            gl.load(X_static_scale),
+            bias,
+            gl.load(Quant_static_scale),
+            alpha,
+            limit,
+            SWIGLU_ADD_RESIDUAL,
+            M - off_x_m > 16,
         )
     else:
-        tl.static_assert(
-            ACTIVATION_REDUCTION_N == 1,
-            "Activation reduction must be 1 if no activation fn is provided",
-        )
-        out = acc
+        # scalar fp8 scale
+        if X_static_scale is not None:
+            acc = acc * gl.load(X_static_scale)
 
-    if Gammas is not None:
-        offs_m = BLOCK_M * block_id + gl.arange(0, BLOCK_M)
-        mask_m = offs_m < M
-        gammas = gl.amd.gfx1250.buffer_load(
-            Gammas + start_m, offs_m, mask=mask_m, other=0.0
-        )
-        out *= gammas[:, None]
+        if B is not None:
+            gl.amd.gfx1250.tdm.async_wait(0)
+            bias = bias_buffer.reshape((BLOCK_N,)).load(
+                layout=gl.SliceLayout(0, WMMA_LAYOUT)
+            )
+            acc = acc + bias[None, :]
 
-    # quant
-    if HAS_MX_OUT:
-        tl.static_assert(
-            OUT_BLOCK_N % 32 == 0,
-            "HAS_MX_OUT requires OUT_BLOCK_N % 32 == 0",
-        )
-        NUM_QB: tl.constexpr = OUT_BLOCK_N // 32
-        out_3d = tl.reshape(out, [BLOCK_M, NUM_QB, 32])
-        scale_e8m0, quant_scale = _mxfp8_quant_op(out_3d, QUANT_AXIS=2)
-        out = tl.reshape(out_3d * quant_scale, [BLOCK_M, OUT_BLOCK_N]).to(tl.float8e4nv)
-        scale_exp_2d = tl.reshape(scale_e8m0, [BLOCK_M, NUM_QB])
-        offs_m_s = BLOCK_M * block_id + gl.arange(0, BLOCK_M)
-        mask_m_s = offs_m_s < M
-        offs_n_s = NUM_QB * pid_n + gl.arange(0, NUM_QB)
-        mask_n_s = offs_n_s < tl.cdiv(yN, 32)
-        offs_y_mx = (start_m + offs_m_s)[:, None] * stride_y_mx_m + offs_n_s[
-            None, :
-        ] * stride_y_mx_n
-        gl.amd.gfx1250.buffer_store(
-            scale_exp_2d,
-            YMxScale,
-            offs_y_mx,
-            mask=mask_m_s[:, None] & mask_n_s[None, :],
-        )
-    elif Quant_static_scale is not None:
-        out = _compute_static_fp8_quant(out, gl.load(Quant_static_scale))
-    else:
-        out = out.to(tl.bfloat16)
+        if APPLY_SWIGLU:
+            out = _swiglu(acc, alpha, limit, ADD_RESIDUAL=SWIGLU_ADD_RESIDUAL)
+            tl.static_assert(
+                out.shape[1] == OUT_BLOCK_N,
+                f"Activation fn out.shape[1] ({out.shape[1]}) doesn't match computed OUT_BLOCK_N ({OUT_BLOCK_N})",
+            )
+        else:
+            tl.static_assert(
+                ACTIVATION_REDUCTION_N == 1,
+                "Activation reduction must be 1 if no activation fn is provided",
+            )
+            out = acc
+
+        if Gammas is not None:
+            offs_m = BLOCK_M * block_id + gl.arange(0, BLOCK_M)
+            mask_m = offs_m < M
+            gammas = gl.amd.gfx1250.buffer_load(
+                Gammas + start_m, offs_m, mask=mask_m, other=0.0
+            )
+            out *= gammas[:, None]
+
+        # quant
+        if HAS_MX_OUT:
+            tl.static_assert(
+                OUT_BLOCK_N % 32 == 0,
+                "HAS_MX_OUT requires OUT_BLOCK_N % 32 == 0",
+            )
+            NUM_QB: tl.constexpr = OUT_BLOCK_N // 32
+            out_3d = tl.reshape(out, [BLOCK_M, NUM_QB, 32])
+            scale_e8m0, quant_scale = _mxfp8_quant_op(out_3d, QUANT_AXIS=2)
+            out = tl.reshape(out_3d * quant_scale, [BLOCK_M, OUT_BLOCK_N]).to(
+                tl.float8e4nv
+            )
+            scale_exp_2d = tl.reshape(scale_e8m0, [BLOCK_M, NUM_QB])
+            offs_m_s = BLOCK_M * block_id + gl.arange(0, BLOCK_M)
+            mask_m_s = offs_m_s < M
+            offs_n_s = NUM_QB * pid_n + gl.arange(0, NUM_QB)
+            mask_n_s = offs_n_s < tl.cdiv(yN, 32)
+            offs_y_mx = (start_m + offs_m_s)[:, None] * stride_y_mx_m + offs_n_s[
+                None, :
+            ] * stride_y_mx_n
+            gl.amd.gfx1250.buffer_store(
+                scale_exp_2d,
+                YMxScale,
+                offs_y_mx,
+                mask=mask_m_s[:, None] & mask_n_s[None, :],
+            )
+        elif Quant_static_scale is not None:
+            out = _compute_static_fp8_quant(out, gl.load(Quant_static_scale))
+        else:
+            out = out.to(tl.bfloat16)
 
     if EP_SCATTER:
         # Expert-parallel combine: this tile's rows leave for arbitrary rows of a
