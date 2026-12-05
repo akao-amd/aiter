@@ -20,6 +20,7 @@ class LaunchAudit:
     def __init__(self, kernel, expected):
         self.kernel = kernel
         self.expected = {key: expected[key] for key in self.fields}
+        self.static_grid = expected.get("static_grid")
         self.fc1_launches = self.fc2_launches = 0
         self.observed = []
 
@@ -42,6 +43,12 @@ class LaunchAudit:
             assert bound["num_tokens"] == 672
             assert grid == (bound["grid_m"] * bound["grid_n"],)
             actual = {key: bound[name] for key, name in self.fields.items()} | features
+            if self.static_grid is not None:
+                assert type(bound["STATIC_GRID"]) is bool
+                actual["static_grid"] = bound["STATIC_GRID"]
+                assert actual["static_grid"] == bool(
+                    self.static_grid and not bound["APPLY_SWIGLU"]
+                )
             actual.update(
                 role="fc1" if bound["APPLY_SWIGLU"] else "fc2",
                 N=bound["N"],

@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "STATIC_GRID",
     ],
 )
 
@@ -1039,6 +1040,7 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    STATIC_GRID: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
@@ -1086,7 +1088,13 @@ def _moe_gemm_a8w4_decode(
         pid = remap_xcd(pid, total_actual_tiles, XCD_SWIZZLE)
     else:
         unpadded_m = grid_m
-    pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
+    if STATIC_GRID:
+        gl.static_assert(not APPLY_SWIGLU and BLOCK_M == 16 and BLOCK_N == 256)
+        gl.static_assert(BLOCK_K == 256 and NUM_BUFFERS == 2 and num_warps == 4)
+        gl.static_assert(ROW_TILE_FACTOR == 1 and WEIGHT_K_LIMIT == 1440)
+        pid_m, pid_n = pid_grid(pid.to(gl.uint32), unpadded_m, 12, 1)
+    else:
+        pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
     # unpack expert data
     expt_data = gl.load(ExptData + pid_m)
     if XCD_SWIZZLE == 1 and expt_data == -1:
