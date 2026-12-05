@@ -64,6 +64,34 @@ def choose(p, *, backend="gluon", producer=None, tile=64, segments=4):
     )
 
 
+def metadata_case(slots, live, capacity):
+    def tensor(shape, dtype):
+        return torch.empty(shape, dtype=dtype, device="meta")
+
+    q = tensor((live, 32, 64), e4m3_dtype)
+    k = tensor((200000, 64, 4, 64), e4m3_dtype)
+    return dict(
+        q=q,
+        k=k,
+        v=k,
+        out=tensor(q.shape, torch.bfloat16),
+        cu_seqlens_q=tensor((slots + 1,), torch.int32),
+        max_seqlen_q=1,
+        seqused_k=tensor((slots,), torch.int32),
+        max_seqlen_k=capacity,
+        softmax_scale=0.125,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=tensor((slots, capacity // 64), torch.int32),
+        softcap=0,
+        q_descale=None,
+        k_descale=None,
+        v_descale=None,
+        backend="gluon",
+        equal_seqlen_q=True,
+    )
+
+
 def test_default_off_and_primary_shape(monkeypatch):
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
     monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
@@ -165,34 +193,65 @@ def test_public_wrapper_scratch_and_merge(monkeypatch, slots, live, capacity, en
 
     monkeypatch.setattr(ua, "_reduce_segments_gfx1250", merge)
 
-    def tensor(shape, dtype):
-        return torch.empty(shape, dtype=dtype, device="meta")
-
-    q = tensor((live, 32, 64), e4m3_dtype)
-    k = tensor((200000, 64, 4, 64), e4m3_dtype)
-    out = tensor(q.shape, torch.bfloat16)
-    result = ua.unified_attention(
-        q=q,
-        k=k,
-        v=k,
-        out=out,
-        cu_seqlens_q=tensor((slots + 1,), torch.int32),
-        max_seqlen_q=1,
-        seqused_k=tensor((slots,), torch.int32),
-        max_seqlen_k=capacity,
-        softmax_scale=0.125,
-        causal=True,
-        window_size=(-1, -1),
-        block_table=tensor((slots, capacity // 64), torch.int32),
-        softcap=0,
-        q_descale=None,
-        k_descale=None,
-        v_descale=None,
-        backend="gluon",
-        equal_seqlen_q=True,
-    )
-    assert result is out
+    kwargs = metadata_case(slots, live, capacity)
+    result = ua.unified_attention(**kwargs)
+    assert result is kwargs["out"]
     assert_audit(observed, slots, enabled)
+
+
+@pytest.mark.parametrize("slots,live,capacity", [(168, 168, 32768), (48, 44, 131072)])
+@pytest.mark.parametrize("use_sinks", [True, False])
+def test_real_preflight_replay_stock_scope(
+    monkeypatch, slots, live, capacity, use_sinks
+):
+    """Exercise benchmark audit scopes without GPU execution or numerical claims."""
+    from ow_bench import attention_primary_split as preflight
+
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
+    monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
+    monkeypatch.setattr(ua, "get_num_sms", lambda: 96)
+    monkeypatch.setattr(ua, "_UA_PRIMARY_DECODE_SPLIT", False)
+    grids = []
+
+    class NoGpuKernel:
+        def __getitem__(self, grid):
+            def launch(**kwargs):
+                grids.append(tuple(grid))
+
+            return launch
+
+    kernel = NoGpuKernel()
+    monkeypatch.setattr(ua, "kernel_unified_attention_decode_2h", kernel)
+    monkeypatch.setattr(ua, "_reduce_segments_gfx1250", lambda *args, **kwargs: None)
+    kwargs = metadata_case(slots, live, capacity)
+    kwargs["sinks"] = (
+        torch.empty((32,), dtype=torch.float32, device="meta") if use_sinks else None
+    )
+    monkeypatch.setattr(preflight.sweep, "make_case", lambda *args, **kw: (kwargs, []))
+    monkeypatch.setattr(
+        preflight.sweep, "reference", lambda kw, *args: torch.empty_like(kw["out"])
+    )
+    monkeypatch.setattr(preflight.sweep, "check", lambda *args, **kw: {})
+
+    def capture(call, warmup):
+        call()
+        return SimpleNamespace(replay=call), []
+
+    monkeypatch.setattr(preflight.sweep, "capture", capture)
+    records = preflight.validate_real(
+        ua, slots=slots, live=live, context=capacity, use_sinks=use_sinks, ref=None
+    )
+    assert len(records) == 2
+    stock = preflight.expected_split(slots, False)
+    candidate = preflight.expected_split(slots, True)
+    assert grids == [(2, slots, stock)] * 4 + [(2, slots, candidate)] * 3 + [
+        (2, slots, stock)
+    ]
+    for enabled, row in zip((False, True), records):
+        preflight.assert_audit(row["launch_configs"], slots, enabled)
+        preflight.assert_audit(row["replay_stock_launch_configs"], slots, False)
+    assert ua.kernel_unified_attention_decode_2h is kernel
+    assert not ua._UA_PRIMARY_DECODE_SPLIT
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="controller GPU request")
