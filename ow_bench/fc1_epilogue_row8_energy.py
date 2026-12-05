@@ -1,0 +1,376 @@
+# SPDX-License-Identifier: MIT
+# opt_weekend BRIEF.md v1 + Amendment 1; controller lane v2.1
+"""Measure FC1 eight-row epilogue in recovered full-MoE power phases."""
+
+import argparse
+from contextlib import contextmanager
+from functools import partial
+import importlib
+import json
+import math
+from pathlib import Path
+import random
+import statistics
+import sys
+import time
+from unittest.mock import patch
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pool", type=int, default=4)
+    parser.add_argument("--calls", type=int, default=32)
+    parser.add_argument("--seconds", type=float, default=8.0)
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--operation", choices=["full_moe"], default="full_moe")
+    parser.add_argument(
+        "--patterns",
+        nargs="+",
+        choices=["random", "uniform", "tied", "skewed", "concentrated"],
+        default=["random", "uniform", "tied", "skewed", "concentrated"],
+    )
+    parser.add_argument(
+        "--timing-patterns", nargs="+", default=["random", "skewed", "concentrated"]
+    )
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--power-output", type=Path)
+    parser.add_argument("--describe", action="store_true")
+    parser.add_argument("--fc1-epilogue-row8", action="store_true")
+    args = parser.parse_args()
+    if min(args.pool, args.calls, args.rounds) < 1 or args.calls % args.pool:
+        parser.error("Pool/calls/rounds must be positive; calls a multiple of pool")
+    if not math.isfinite(args.seconds) or not 3 <= args.seconds <= 30:
+        parser.error("Power phase seconds must be finite and in [3,30]")
+    if any(p not in args.patterns for p in args.timing_patterns):
+        parser.error("Timing patterns must also be checked")
+    return args
+
+
+def candidate_configs(args):
+    if args.fc1_epilogue_row8:
+        return [
+            dict(
+                block_m=16,
+                block_n=256,
+                block_k=256,
+                num_buffers=2,
+                num_warps=4,
+                row_tile_factor=1,
+                weight_k_limit=1440,
+                fc1_epilogue_row8=enabled,
+            )
+            for enabled in (False, True)
+        ]
+    return [
+        dict(
+            block_m=16,
+            block_n=256,
+            block_k=256,
+            num_buffers=2,
+            num_warps=4,
+            row_tile_factor=1,
+            weight_k_limit=limit,
+        )
+        for limit in (0, 1440)
+    ]
+
+
+def work_proxy(hist, candidate):
+    """FC2 logical byte requests only; measured gross energy includes full MoE."""
+    tiles = sum((count + 15) // 16 for count in hist)
+    weight_k = candidate.get("weight_k_limit") or 1536
+    return dict(
+        active_experts=sum(count > 0 for count in hist),
+        compute_row_tiles=tiles,
+        compute_ctas=tiles * 12,
+        padded_matrix_rows=tiles * 16,
+        padded_k=1536,
+        weight_read_k=weight_k,
+        matrix_flops_proxy=2 * tiles * 16 * 2880 * 1536,
+        weight_bytes_proxy=tiles * 2880 * weight_k // 2,
+        weight_scale_bytes_proxy=tiles * 2880 * 1536 // 32,
+    )
+
+
+def main():
+    args = parse_args()
+    configs = candidate_configs(args)
+    candidate_set = (
+        "fc1_epilogue_row8_B12" if args.fc1_epilogue_row8 else "zero_weight_K_B8"
+    )
+    if not configs:
+        raise ValueError("No selected candidate matches filters")
+    if args.describe:
+        print(
+            json.dumps(
+                dict(
+                    brief="v1 + Amendment 1",
+                    batch=168,
+                    candidates=configs,
+                    candidate_set=candidate_set,
+                    operation=args.operation,
+                    phase_seconds=args.seconds,
+                    exclusive="gpus: 1x",
+                    timing_rows=len(configs) * len(args.timing_patterns) * args.rounds,
+                )
+            )
+        )
+        return
+    if args.output.exists():
+        raise FileExistsError("Preserve previous evidence; use a new output path")
+
+    import torch
+    import triton
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from ow_bench.fc1_epilogue_row8_audit import LaunchAudit
+    from ow_bench.power_sample import PowerSampler
+    from op_tests.triton_tests.moe.test_moe_a8w4_up_row_tiles import (
+        assert_exact,
+        down,
+        make_inputs,
+        make_weights,
+        up,
+    )
+    from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+    assert get_arch() == "gfx1250"
+    mod = importlib.import_module("aiter.ops.triton.moe.moe_op_gemm_a8w4")
+    routing_mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
+    routing_mod.is_tdm_avail = lambda: False
+    stock_config = mod.get_kernel_config_gluon
+    kernel = mod._moe_gemm_a8w4_decode_gluon
+    mod._32K_MOE_UP_ROW_TILES = True
+    weights = [make_weights(51 + bank) for bank in range(args.pool)]
+    cases = {pattern: make_inputs(168, pattern) for pattern in args.patterns}
+    rd = next(iter(cases.values()))[2]
+    baseline = stock_config(672, 2880, 1536, rd)
+    baseline_effective = dict(baseline, row_tile_factor=1, weight_k_limit=0)
+    if args.fc1_epilogue_row8:
+        baseline_effective.update(weight_k_limit=1440, fc1_epilogue_row8=False)
+    assert tuple(
+        baseline_effective[key]
+        for key in ("block_m", "block_n", "block_k", "num_buffers", "num_warps")
+    ) == (16, 256, 256, 2, 4)
+    mod._GPT_OSS_SPARSE_FC1_WMMA = True
+    mod._GPT_OSS_SPARSE_FC1_EPILOGUE = True
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    padding_decl = None
+
+    def save(record):
+        with args.output.open("a") as stream:
+            stream.write(json.dumps(record) + "\n")
+        print(json.dumps(record), flush=True)
+
+    def call(bank, case, full=False, raw=False):
+        result = up(partial(mod.moe_gemm_a8w4, zero_padded_N=2880), case, weights[bank])
+        return (
+            down(
+                partial(mod.moe_gemm_a8w4, zero_padded_K=padding_decl),
+                result,
+                case,
+                weights[bank],
+                not raw,
+            )
+            if full or raw
+            else result
+        )
+
+    @contextmanager
+    def configured(candidate=None):
+        nonlocal padding_decl
+        effective = dict(baseline_effective)
+        effective["weight_k_limit"] = (
+            candidate["weight_k_limit"]
+            if candidate
+            else baseline_effective["weight_k_limit"]
+        )
+        if args.fc1_epilogue_row8 and candidate is not None:
+            effective.update(
+                block_k=candidate["block_k"],
+                num_buffers=candidate["num_buffers"],
+                fc1_epilogue_row8=candidate["fc1_epilogue_row8"],
+            )
+        audit = LaunchAudit(kernel, effective)
+        previous_decl = padding_decl
+        padding_decl = effective["weight_k_limit"] or None
+        try:
+            with patch.object(mod, "_moe_gemm_a8w4_decode_gluon", audit), patch.object(
+                mod,
+                "_GPT_OSS_FC1_EPILOGUE_ROW8",
+                effective.get("fc1_epilogue_row8", False),
+            ):
+                yield effective, audit
+        finally:
+            padding_decl = previous_decl
+
+    with configured():
+        stock = {
+            pattern: [
+                [call(bank, case, full) for full in (False, True)]
+                + ([call(bank, case, raw=True)] if args.fc1_epilogue_row8 else [])
+                for bank in range(args.pool)
+            ]
+            for pattern, case in cases.items()
+        }
+    for candidate in configs:
+        with configured(candidate) as (effective, audit):
+            for pattern, case in cases.items():
+                for bank in range(args.pool):
+                    for full in (False, True):
+                        assert_exact(
+                            call(bank, case, full), stock[pattern][bank][int(full)]
+                        )
+                    if args.fc1_epilogue_row8:
+                        assert_exact(
+                            call(bank, case, raw=True), stock[pattern][bank][2]
+                        )
+            save(
+                dict(
+                    brief="v1 + Amendment 1",
+                    kind="correctness",
+                    candidate=candidate,
+                    effective_config=effective,
+                    launch_audit=audit.summary(),
+                    status="pass",
+                    patterns=args.patterns,
+                    banks=args.pool,
+                    intermediate_final_exact=True,
+                    raw_fc2_exact=bool(args.fc1_epilogue_row8),
+                )
+            )
+
+    full = args.operation == "full_moe"
+    histograms = {
+        pattern: case[2].expt_hist.tolist() for pattern, case in cases.items()
+    }
+
+    def capture(case, expected):
+        for bank in range(args.pool):
+            call(bank, case, full)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outputs = [call(idx % args.pool, case, full) for idx in range(args.calls)]
+        for out in outputs:
+            out.view(torch.uint8).fill_(0x7F)
+        graph.replay()
+        torch.cuda.synchronize()
+        for idx, out in enumerate(outputs):
+            assert_exact(out, expected[idx % args.pool][int(full)])
+        for _ in range(3):
+            graph.replay()
+        torch.cuda.synchronize()
+        return graph, outputs
+
+    def measure(case, expected, candidate, phase_id):
+        with configured(candidate) as (effective, audit):
+            graph, outputs = capture(case, expected)
+            start_epoch = time.time()
+            begin = time.monotonic()
+            save(
+                dict(
+                    brief="v1 + Amendment 1",
+                    kind="phase_start",
+                    phase=phase_id,
+                    epoch_s=start_epoch,
+                    effective_config=effective,
+                )
+            )
+            samples = []
+            batches = 0
+            gpu_ms = 0.0
+            while time.monotonic() - begin < args.seconds:
+                start = torch.cuda.Event(enable_timing=True)
+                end = torch.cuda.Event(enable_timing=True)
+                start.record()
+                for _ in range(8):
+                    graph.replay()
+                end.record()
+                # Bound queued GPU work so wall-time phases match power windows.
+                end.synchronize()
+                elapsed = start.elapsed_time(end)
+                gpu_ms += elapsed
+                batches += 1
+                samples.append(elapsed * 1000 / (args.calls * 8))
+            end_epoch = time.time()
+            save(
+                dict(
+                    brief="v1 + Amendment 1",
+                    kind="phase_end",
+                    phase=phase_id,
+                    epoch_s=end_epoch,
+                    begin_epoch_s=start_epoch,
+                )
+            )
+            for idx, out in enumerate(outputs):
+                assert_exact(out, expected[idx % args.pool][int(full)])
+            graph.reset()
+            return dict(
+                median_us=statistics.median(samples),
+                samples_us=samples,
+                start_epoch_s=start_epoch,
+                end_epoch_s=end_epoch,
+                gpu_ms=gpu_ms,
+                calls=batches * 8 * args.calls,
+                effective_config=effective,
+                launch_audit=audit.summary(),
+            )
+
+    schedule = [
+        (pattern, candidate)
+        for pattern in args.timing_patterns
+        for candidate in configs
+    ]
+    rng = random.Random(1205)
+    power_output = args.power_output or args.output.with_suffix(".power.jsonl")
+    with PowerSampler(power_output):
+        for round_id in range(args.rounds):
+            rng.shuffle(schedule)
+            for pattern, candidate in schedule:
+                variant = (
+                    f"wp{int(candidate['fc1_epilogue_row8'])}"
+                    if args.fc1_epilogue_row8
+                    else f"wk{candidate['weight_k_limit']}"
+                )
+                name = f"r{round_id}_{pattern}_{variant}"
+                case, expected = cases[pattern], stock[pattern]
+                before = measure(case, expected, None, name + "_A1")
+                result = measure(case, expected, candidate, name + "_B")
+                after = measure(case, expected, None, name + "_A2")
+                save(
+                    dict(
+                        brief="v1 + Amendment 1",
+                        kind="energy_timing",
+                        status="pass",
+                        batch=168,
+                        round=round_id,
+                        pattern=pattern,
+                        candidate=candidate,
+                        routing_histogram=histograms[pattern],
+                        candidate_set=(
+                            candidate_set if args.fc1_epilogue_row8 else "zero_weight_K"
+                        ),
+                        work_proxy=work_proxy(histograms[pattern], candidate),
+                        baseline_work_proxy=work_proxy(
+                            histograms[pattern],
+                            dict(baseline_effective),
+                        ),
+                        operation=args.operation,
+                        baseline_config=baseline,
+                        baseline_effective_config=baseline_effective,
+                        effective_config=result["effective_config"],
+                        launch_audit=result["launch_audit"],
+                        pool=args.pool,
+                        a_before=before,
+                        b_fused=result,
+                        a_after=after,
+                        torch=torch.__version__,
+                        triton=triton.__version__,
+                        note="Join runner power samples by epoch; isolated latency alone is not the objective",
+                    )
+                )
+
+
+if __name__ == "__main__":
+    main()
