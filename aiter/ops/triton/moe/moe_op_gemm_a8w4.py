@@ -41,6 +41,33 @@ _GPT_OSS_SPARSE_FC1_EPILOGUE = (
 )
 
 
+def _parse_moe_general(value):
+    """AITER_GPT_OSS_MOE_GENERAL: "", "0", "fc1", "fc2", "fc1,fc2" or "1"/"all"."""
+    parts = {p.strip() for p in value.split(",") if p.strip()}
+    if parts & {"1", "all"}:
+        return True, True
+    unknown = parts - {"0", "fc1", "fc2"}
+    if unknown:
+        raise ValueError(f"AITER_GPT_OSS_MOE_GENERAL: unknown parts {sorted(unknown)}")
+    return "fc1" in parts, "fc2" in parts
+
+
+# Opt-in widening of the gpt-oss c168 MoE features (paired+sparse FC1 rows with
+# the zero FC1 N tile; FC2 zero weight K) to the other decode points: TP2 at
+# other batch sizes (tp2-128k: graph bs48 -> M192) and TP1 (intermediate 2880:
+# FC1 N5888 = 2 x 2944 with 5760 live, FC2 K2944 with 2880 live). Default off:
+# with it off every guard below is the c168-only one.
+_MOE_GENERAL_FC1, _MOE_GENERAL_FC2 = _parse_moe_general(
+    os.environ.get("AITER_GPT_OSS_MOE_GENERAL", "")
+)
+# (N, K) -> live N of the gate/up-interleaved FC1 (zero rows after it).
+_MOE_GENERAL_FC1_SHAPES = {(3072, 2944): 2880, (5888, 2944): 5760}
+# (N, K) -> live K of FC2 (zero packed weight columns after it).
+_MOE_GENERAL_FC2_SHAPES = {(2880, 1536): 1440, (2880, 2944): 2880}
+# Decode-sized routed row counts only (graph bs <= 168 at top-4).
+_MOE_GENERAL_MAX_M = 672
+
+
 def can_overflow_int32(tensor: torch.Tensor):
     max_int32 = (1 << 31) - 1
     offset = 0
@@ -342,6 +369,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     }
     if "up_row_tiles" in cfg:
         ret["up_row_tiles"] = cfg["up_row_tiles"]
+    if "weight_k_tiles" in cfg:
+        ret["weight_k_tiles"] = cfg["weight_k_tiles"]
     return ret
 
 
@@ -493,16 +522,20 @@ def moe_gemm_a8w4(
         reduction_n_matmul = 1
         apply_swiglu_reduction = False
         reduction_n_reduction = 1
-    # Pair BM16 routing blocks only for the measured c168 TP2 up projection.
+    # Pair BM16 routing blocks only for the measured c168 TP2 up projection
+    # (plus, with AITER_GPT_OSS_MOE_GENERAL fc1, the other gpt-oss decode FC1s).
     row_tile_factor = 1
+    paired_shape = (M == 672 and N == 3072 and K == 2944) or (
+        _MOE_GENERAL_FC1
+        and 0 < M <= _MOE_GENERAL_MAX_M
+        and (N, K) in _MOE_GENERAL_FC1_SHAPES
+    )
     if (
         _32K_MOE_UP_ROW_TILES
         and use_gluon
         and block_m == 16
         and config["persistent_iters"] <= 1
-        and M == 672
-        and N == 3072
-        and K == 2944
+        and paired_shape
         and apply_swiglu_matmul
         and routing_data.n_expts_tot == 128
         and routing_data.n_expts_act == 4
@@ -626,8 +659,17 @@ def moe_gemm_a8w4(
         use_gluon
         and block_m == 16
         and config["persistent_iters"] <= 1
-        and zero_padded_N == 2880
-        and N == 3072
+        and (
+            (zero_padded_N == 2880 and N == 3072)
+            or (
+                # The omitted last BN tile must be wholly zero rows.
+                _MOE_GENERAL_FC1
+                and zero_padded_N is not None
+                and _MOE_GENERAL_FC1_SHAPES.get((N, K)) == zero_padded_N
+                and N % config["block_n"] == 0
+                and N - zero_padded_N >= config["block_n"]
+            )
+        )
         and K == 2944
         and row_tile_factor == 2
         and config["block_n"] == 128
@@ -636,27 +678,51 @@ def moe_gemm_a8w4(
         and scatter_indx is None
         and y_ptr.dtype == torch.float8_e4m3fn
         and stride_y_n == 1
-        and stride_y_m == 1536
+        and stride_y_m == N // 2
     )
     # The last compute CTA fills the omitted tile's zero FP8 output.
     # Keep N and the output allocation at their physical padded widths.
     # pid grid
     weight_k_limit = 0
+    fc2_general = (
+        _MOE_GENERAL_FC2
+        and use_gluon
+        and block_m == 16
+        and 0 < M <= _MOE_GENERAL_MAX_M
+        and (N, K) in _MOE_GENERAL_FC2_SHAPES
+        and not apply_swiglu_matmul
+    )
+    if fc2_general and "weight_k_tiles" in config:
+        # TP1 FC2 K2944 is not a multiple of BK256 (CLAMP_BOUNDS, which the
+        # weight-K kernel excludes): take the configured BK128 tiles instead.
+        config = dict(config)
+        config.update(
+            block_k=config["weight_k_tiles"]["block_k"],
+            num_buffers=min(
+                config["weight_k_tiles"]["num_buffers"],
+                triton.cdiv(K, config["weight_k_tiles"]["block_k"]),
+            ),
+        )
     if (
-        zero_padded_K == 1440
+        (
+            (zero_padded_K == 1440 and M == 672 and N == 2880 and K == 1536)
+            or (
+                fc2_general
+                and zero_padded_K is not None
+                and _MOE_GENERAL_FC2_SHAPES[(N, K)] == zero_padded_K
+            )
+        )
         and use_gluon
         and get_arch() == "gfx1250"
         and block_m == 16
-        and M == 672
-        and N == 2880
-        and K == 1536
         and not apply_swiglu_matmul
         and routing_data.n_expts_tot == 128
         and routing_data.n_expts_act == 4
         and config["num_ctas"] == 1
         and config["persistent_iters"] == 1
         and config["split_k"] == 1
-        and config["block_k"] == 256
+        and (config["block_k"] == 256 or (fc2_general and config["block_k"] == 128))
+        and K % config["block_k"] == 0
         and config["block_n"] == 256
         and config["num_buffers"] == 2
         and config["num_warps"] == 4
