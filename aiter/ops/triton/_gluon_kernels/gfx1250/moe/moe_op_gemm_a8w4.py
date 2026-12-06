@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "WEIGHT_N_LIMIT",
     ],
 )
 
@@ -1039,9 +1040,25 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    WEIGHT_N_LIMIT: gl.constexpr = 0,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if WEIGHT_N_LIMIT:
+        gl.static_assert(WEIGHT_N_LIMIT == 2880 and ZERO_PAD_N)
+        gl.static_assert(APPLY_SWIGLU and ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
+        gl.static_assert(BLOCK_N == 128 and BLOCK_K == 128 and NUM_BUFFERS == 3)
+        gl.static_assert(num_warps == 4 and XCD_SWIZZLE == 1)
+        gl.static_assert(PRESHUFFLED and not CLAMP_BOUNDS and WEIGHT_K_LIMIT == 0)
+        gl.static_assert(
+            SPARSE_ROW_WMMA and SPARSE_ROW_EPILOGUE and PACKED_EPILOGUE_STORE
+        )
+        gl.static_assert(not is_x_microscaled and GatherIndx is None and Gammas is None)
+        gl.static_assert(not HAS_MX_OUT and not EP_SCATTER)
+        gl.static_assert(X_static_scale is not None and Quant_static_scale is not None)
+        gl.static_assert(
+            X.dtype.element_ty == gl.float8e4nv and Y.dtype.element_ty == gl.float8e4nv
+        )
     if WEIGHT_K_LIMIT:
         gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)
@@ -1233,7 +1250,7 @@ def _moe_gemm_a8w4_decode(
         w_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             base=W,
             shape=(
-                N // W_PRESHUFFLE_FACTOR,
+                (WEIGHT_N_LIMIT if WEIGHT_N_LIMIT else N) // W_PRESHUFFLE_FACTOR,
                 (WEIGHT_K_LIMIT if WEIGHT_K_LIMIT else K)
                 // W_K_DIVISOR
                 * W_PRESHUFFLE_FACTOR,
@@ -1252,7 +1269,10 @@ def _moe_gemm_a8w4_decode(
         )
     w_scales_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
         base=WMxScale,
-        shape=(N // PRESHUFFLE_FACTOR, tl.cdiv(K, MX_PACK_DIVISOR) * PRESHUFFLE_FACTOR),
+        shape=(
+            (WEIGHT_N_LIMIT if WEIGHT_N_LIMIT else N) // PRESHUFFLE_FACTOR,
+            tl.cdiv(K, MX_PACK_DIVISOR) * PRESHUFFLE_FACTOR,
+        ),
         strides=(stride_w_mx_n, stride_w_mx_k),
         block_shape=(SCALE_BLOCK_N, PACKED_MX_BLOCK),
         layout=SHARED_LAYOUT_W_SCALES,
