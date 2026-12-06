@@ -42,6 +42,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "PACKED_EPILOGUE_STORE",
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
+        "PAIRED_FC2_WMMA",
     ],
 )
 
@@ -962,6 +963,39 @@ def _sparse_wmma_rows(x, w, scales, acc, second):
     return gl.convert_layout(result, parent, assert_trivial=True)
 
 
+@gluon.jit
+def _paired_fc2_epilogue(acc, xscale, bias, Gammas, start_m, tile_m, M, second):
+    BN: gl.constexpr = acc.shape[1]
+    parent: gl.constexpr = acc.type.layout
+    a0, a1 = acc.reshape(2, 16, BN).permute(1, 2, 0).split()
+    a0 = gl.convert_layout(a0, parent, assert_trivial=True)
+    a1 = gl.convert_layout(a1, parent, assert_trivial=True)
+    a0 = a0 * xscale
+    if bias is not None:
+        a0 = a0 + bias[None, :]
+    if Gammas is not None:
+        offs0 = tile_m + gl.arange(0, 16, layout=gl.SliceLayout(1, parent))
+        gamma0 = gl.amd.gfx1250.buffer_load(
+            Gammas + start_m, offs0, mask=offs0 < M, other=0.0
+        )
+        a0 = a0 * gamma0[:, None]
+    out0 = a0.to(gl.bfloat16)
+    out1 = gl.full((16, BN), 0, gl.bfloat16, parent)
+    if second:
+        a1 = a1 * xscale
+        if bias is not None:
+            a1 = a1 + bias[None, :]
+        if Gammas is not None:
+            offs1 = tile_m + 16 + gl.arange(0, 16, layout=gl.SliceLayout(1, parent))
+            gamma1 = gl.amd.gfx1250.buffer_load(
+                Gammas + start_m, offs1, mask=offs1 < M, other=0.0
+            )
+            a1 = a1 * gamma1[:, None]
+        out1 = a1.to(gl.bfloat16)
+    out = gl.join(out0, out1).permute(2, 0, 1).reshape(32, BN)
+    return gl.convert_layout(out, parent, assert_trivial=True)
+
+
 @gluon.jit(
     launch_metadata=matmul_launch_metadata,
     do_not_specialize=["num_tokens"],
@@ -1039,9 +1073,14 @@ def _moe_gemm_a8w4_decode(
     PACKED_EPILOGUE_STORE: gl.constexpr = False,
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
+    PAIRED_FC2_WMMA: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if PAIRED_FC2_WMMA:
+        gl.static_assert(not APPLY_SWIGLU and not EP_SCATTER and not HAS_MX_OUT)
+        gl.static_assert(BLOCK_M == 32 and ROW_TILE_FACTOR == 2 and num_warps == 4)
+        gl.static_assert(not is_x_microscaled and GatherIndx is None)
     if WEIGHT_K_LIMIT:
         gl.static_assert(not APPLY_SWIGLU and PRESHUFFLED and not CLAMP_BOUNDS)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)
@@ -1221,6 +1260,17 @@ def _moe_gemm_a8w4_decode(
             block_shape=(BLOCK_M, BLOCK_K),
             layout=SHARED_LAYOUT_X,
         )
+        if PAIRED_FC2_WMMA:
+            SHARED_LAYOUT_X16: gl.constexpr = gl.PaddedSharedLayout.with_identity_for(
+                [[BLOCK_K, 16]], [16, BLOCK_K], [1, 0]
+            )
+            x16_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
+                base=X,
+                shape=(M, K),
+                strides=(stride_x_m, stride_x_k),
+                block_shape=(16, BLOCK_K),
+                layout=SHARED_LAYOUT_X16,
+            )
     else:
         x_desc = gl.amd.gfx1250.tdm.make_tensor_descriptor(
             base=X,
@@ -1375,11 +1425,16 @@ def _moe_gemm_a8w4_decode(
             w_buffer.index(write_idx % NUM_BUFFERS),
         )
         if GatherIndx is None:
-            gl.amd.gfx1250.tdm.async_load(
-                x_desc,
-                [off_x_m, 0],
-                x_buffer.index(write_idx % NUM_BUFFERS),
-            )
+            if PAIRED_FC2_WMMA and M - off_x_m <= 16:
+                gl.amd.gfx1250.tdm.async_load(
+                    x16_desc,
+                    [off_x_m, 0],
+                    x_buffer.index(write_idx % NUM_BUFFERS).slice(0, 16, 0),
+                )
+            else:
+                gl.amd.gfx1250.tdm.async_load(
+                    x_desc, [off_x_m, 0], x_buffer.index(write_idx % NUM_BUFFERS)
+                )
         else:
             gl.amd.gfx1250.tdm.async_gather(
                 x_desc,
@@ -1421,6 +1476,10 @@ def _moe_gemm_a8w4_decode(
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
+        if PAIRED_FC2_WMMA:
+            x16_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                x16_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+            )
         w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             w_scales_desc, add_offsets=[0, PACKED_MX_BLOCK], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1445,11 +1504,16 @@ def _moe_gemm_a8w4_decode(
             w_buffer.index(write_idx % NUM_BUFFERS),
         )
         if GatherIndx is None:
-            gl.amd.gfx1250.tdm.async_load(
-                x_desc,
-                [off_x_m, 0],
-                x_buffer.index(write_idx % NUM_BUFFERS),
-            )
+            if PAIRED_FC2_WMMA and M - off_x_m <= 16:
+                gl.amd.gfx1250.tdm.async_load(
+                    x16_desc,
+                    [off_x_m, 0],
+                    x_buffer.index(write_idx % NUM_BUFFERS).slice(0, 16, 0),
+                )
+            else:
+                gl.amd.gfx1250.tdm.async_load(
+                    x_desc, [off_x_m, 0], x_buffer.index(write_idx % NUM_BUFFERS)
+                )
         else:
             gl.amd.gfx1250.tdm.async_gather(
                 x_desc,
@@ -1495,6 +1559,10 @@ def _moe_gemm_a8w4_decode(
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
+        if PAIRED_FC2_WMMA:
+            x16_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                x16_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+            )
         w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             w_scales_desc, add_offsets=[0, PACKED_MX_BLOCK], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1536,7 +1604,7 @@ def _moe_gemm_a8w4_decode(
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, cur_x_scales, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
-        elif SPARSE_ROW_WMMA:
+        elif SPARSE_ROW_WMMA or PAIRED_FC2_WMMA:
             acc = _sparse_wmma_rows(cur_x, cur_w, cur_w_scales, acc, M - off_x_m > 16)
         else:
             acc = gl.amd.gfx1250.wmma_scaled(
@@ -1550,11 +1618,16 @@ def _moe_gemm_a8w4_decode(
             w_buffer.index(write_idx % NUM_BUFFERS),
         )
         if GatherIndx is None:
-            gl.amd.gfx1250.tdm.async_load(
-                x_desc,
-                [off_x_m, 0],
-                x_buffer.index(write_idx % NUM_BUFFERS),
-            )
+            if PAIRED_FC2_WMMA and M - off_x_m <= 16:
+                gl.amd.gfx1250.tdm.async_load(
+                    x16_desc,
+                    [off_x_m, 0],
+                    x_buffer.index(write_idx % NUM_BUFFERS).slice(0, 16, 0),
+                )
+            else:
+                gl.amd.gfx1250.tdm.async_load(
+                    x_desc, [off_x_m, 0], x_buffer.index(write_idx % NUM_BUFFERS)
+                )
         else:
             gl.amd.gfx1250.tdm.async_gather(
                 x_desc,
@@ -1600,6 +1673,10 @@ def _moe_gemm_a8w4_decode(
         x_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             x_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
         )
+        if PAIRED_FC2_WMMA:
+            x16_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
+                x16_desc, add_offsets=[0, BLOCK_K], clamp_bounds=CLAMP_BOUNDS
+            )
         w_scales_desc = gl.amd.gfx1250.tdm.update_tensor_descriptor(
             w_scales_desc, add_offsets=[0, PACKED_MX_BLOCK], clamp_bounds=CLAMP_BOUNDS
         )
@@ -1645,7 +1722,7 @@ def _moe_gemm_a8w4_decode(
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, cur_x_scales, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
-        elif SPARSE_ROW_WMMA:
+        elif SPARSE_ROW_WMMA or PAIRED_FC2_WMMA:
             acc = _sparse_wmma_rows(cur_x, cur_w, cur_w_scales, acc, M - off_x_m > 16)
         else:
             acc = gl.amd.gfx1250.wmma_scaled(
@@ -1718,14 +1795,33 @@ def _moe_gemm_a8w4_decode(
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, cur_x_scales, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
-        elif SPARSE_ROW_WMMA:
+        elif SPARSE_ROW_WMMA or PAIRED_FC2_WMMA:
             acc = _sparse_wmma_rows(cur_x, cur_w, cur_w_scales, acc, M - off_x_m > 16)
         else:
             acc = gl.amd.gfx1250.wmma_scaled(
                 cur_x, 0, "e4m3", cur_w, cur_w_scales, "e2m1", acc
             )
 
-    if SPARSE_ROW_EPILOGUE:
+    if PAIRED_FC2_WMMA:
+        gl.static_assert(not APPLY_SWIGLU and (not HAS_MX_OUT) and (not EP_SCATTER))
+        gl.static_assert(X_static_scale is not None and Quant_static_scale is None)
+        bias = None
+        if B is not None:
+            gl.amd.gfx1250.tdm.async_wait(0)
+            bias = bias_buffer.reshape((BLOCK_N,)).load(
+                layout=gl.SliceLayout(0, WMMA_LAYOUT)
+            )
+        out = _paired_fc2_epilogue(
+            acc,
+            gl.load(X_static_scale),
+            bias,
+            Gammas,
+            start_m,
+            BLOCK_M * block_id,
+            M,
+            M - off_x_m > 16,
+        )
+    elif SPARSE_ROW_EPILOGUE:
         gl.static_assert(ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
         gl.static_assert(num_warps == 4 and APPLY_SWIGLU)
         gl.static_assert(not is_x_microscaled and GatherIndx is None)

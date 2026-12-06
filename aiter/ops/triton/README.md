@@ -242,3 +242,12 @@ pytest op_tests/triton_tests/              # all tests
 pytest op_tests/triton_tests/gemm/basic/   # one folder
 python op_tests/op_benchmarks/triton/bench_gemm_a16w16.py
 ```
+
+### Paired gfx1250 FC2 rows
+
+`AITER_GPT_OSS_PAIRED_FC2=1` enables paired16-row routing tiles for the
+Gluon FC2 shape M672/N2880/K1536. The caller must declare zero trailing
+weight columns from K1440. The JSON `down_row_tiles` row controls the
+paired tile. Other shapes and the default flag value use the original path.
+The paired path skips unused upper input and epilogue rows. It retains
+the routing map, FP32 scale/bias/router order and BF16 output.
