@@ -14,8 +14,8 @@ from a separate file, so both arms run in one process on the same inputs. Requir
     run of the same attention (the BF16 path has no clamp and propagates NaN);
   * live rows without injected NaN are byte-identical (no NaN at all);
   * an injected FP8 NaN in V propagates to exactly the BF16 NaN mask;
-  * the served gluon reduce and the Triton reduce are exercised (split-rebalance recorded),
-    and the candidate ISA contains the NaN select (extra unordered compares).
+  * all three changed reduce kernels are exercised natively, and the candidate ISA contains
+    the NaN select (extra unordered compares).
 """
 
 import functools
@@ -151,7 +151,9 @@ CASES = {
     # same batch through the Triton backend: Triton reduce_segments.
     "triton_reduce": dict(batch=166, kv=2049, backend="triton"),
     # gluon 3D producer with the split rebalance: reduce_segments_split_rebalance_gluon.
-    "gluon_rebalance": dict(batch=6, kv=8193, backend="gluon"),
+    # The gfx1250 Gluon 3D path needs a shuffled KV cache (is_3d_gluon_available); all-decode
+    # on gfx1250 routes to 3D, and the gluon backend then takes the split rebalance reduce.
+    "gluon_rebalance": dict(batch=6, kv=8193, backend="gluon", shuffled=True),
 }
 
 
@@ -161,7 +163,10 @@ CASES = {
 def test_fp8_out_nan_propagation(name, inject):
     if arch_info.get_arch() != "gfx1250":
         pytest.skip("gfx1250 only")
-    from op_tests.triton_tests.attention.test_unified_attention import generate_data
+    from op_tests.triton_tests.attention.test_unified_attention import (
+        generate_data,
+        shuffle_kv_cache,
+    )
 
     spec = CASES[name]
     torch.manual_seed(1206)
@@ -172,6 +177,10 @@ def test_fp8_out_nan_propagation(name, inject):
         # non-zero probability for every query head of that KV head in row 0.
         page = int(case.kwargs["block_table"][0, 0])
         case.kwargs["v"].view(torch.uint8)[page, 5, 0, 3] = 0x7F
+    if spec.get("shuffled"):
+        # Shuffle after the injection so the NaN sits at the same logical token / head / dim.
+        k, v = shuffle_kv_cache(case.kwargs["k"], case.kwargs["v"])
+        case.kwargs.update(k=k, v=v, shuffled_kv_cache=True)
     v_descale = case.kwargs["v_descale"]
     output_scale = (v_descale.float().reshape(1) * 2.0**-4).to(torch.float32)
     log = []
@@ -200,10 +209,9 @@ def test_fp8_out_nan_propagation(name, inject):
         (asm_dir / f"{e['kernel'].replace(':', '_')}_{digest}.s").write_text(e["asm"])
 
 
-def test_coverage_of_served_kernels():
-    """Runs last (definition order): the served gluon reduce and the Triton reduce were used.
-    The split-rebalance reduce's coverage is recorded, not required: its change is the same
-    one-argument clamp, and it is not on the served gpt-oss decode path."""
+def test_coverage_of_all_changed_kernels():
+    """Runs last (definition order): every changed reduce kernel was exercised natively
+    (controller rule: B14 integrates only natively exercised sites)."""
     if arch_info.get_arch() != "gfx1250":
         pytest.skip("gfx1250 only")
     used = set()
@@ -213,4 +221,8 @@ def test_coverage_of_served_kernels():
         used=sorted(used),
         split_rebalance_exercised="_reduce_segments_split_rebalance_kernel_gfx1250" in used,
     )))
-    assert used >= {"_reduce_segments_kernel_gfx1250", "reduce_segments"}, used
+    assert used >= {
+        "_reduce_segments_kernel_gfx1250",
+        "reduce_segments",
+        "_reduce_segments_split_rebalance_kernel_gfx1250",
+    }, used
