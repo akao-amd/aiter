@@ -34,6 +34,7 @@ from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
+_FC2_STREAMED_PAIR_X = os.environ.get("AITER_GPT_OSS_FC2_STREAMED_PAIR_X", "0") == "1"
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
 _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") == "1"
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
@@ -376,6 +377,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     }
     if "up_row_tiles" in cfg:
         ret["up_row_tiles"] = cfg["up_row_tiles"]
+    if "down_row_tiles" in cfg:
+        ret["down_row_tiles"] = cfg["down_row_tiles"]
     if "weight_k_tiles" in cfg:
         ret["weight_k_tiles"] = cfg["weight_k_tiles"]
     return ret
@@ -785,6 +788,34 @@ def moe_gemm_a8w4(
         and quant_static_scale is None
     ):
         weight_k_limit = zero_padded_K
+    # Keep routing metadata in its original 16-row block units.
+    down_tiles = config.get("down_row_tiles")
+    streamed_fc2 = (
+        _FC2_STREAMED_PAIR_X
+        and get_arch() == "gfx1250"
+        and (M, N, K) == (672, 2880, 1536)
+        and weight_k_limit == 1440
+        and row_tile_factor == 1
+        and config["block_m"] == 16
+        and config["block_n"] == 256
+        and config["block_k"] == 256
+        and config["num_buffers"] == 2
+        and config["num_warps"] == 4
+        and config["xcd_swizzle"] == 1
+        and expt_hist is not None
+        and expt_hist_sum is not None
+        and expt_block_pid_map is not None
+        and expt_hist.dtype == torch.int32
+        and expt_hist_sum.dtype == torch.int32
+        and expt_block_pid_map.dtype == torch.int32
+        and isinstance(down_tiles, dict)
+        and down_tiles.get("factor") == 2
+        and down_tiles.get("block_n") == config["block_n"]
+        and down_tiles.get("block_k") == config["block_k"]
+        and down_tiles.get("num_buffers") == config["num_buffers"]
+    )
+    if streamed_fc2:
+        row_tile_factor = down_tiles["factor"]
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:
@@ -912,17 +943,20 @@ def moe_gemm_a8w4(
             ROW_TILE_FACTOR=row_tile_factor,
             SPARSE_ROW_WMMA=(
                 _GPT_OSS_SPARSE_FC1_WMMA
+                and apply_swiglu_matmul
                 and row_tile_factor == 2
                 and config["num_warps"] == 4
             ),
             SPARSE_ROW_EPILOGUE=(
                 _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and apply_swiglu_matmul
                 and row_tile_factor == 2
                 and config["num_warps"] == 4
                 and gammas is None
             ),
             PACKED_EPILOGUE_STORE=(
                 _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and apply_swiglu_matmul
                 and row_tile_factor == 2
                 and config["num_warps"] == 4
                 and gammas is None
@@ -934,6 +968,7 @@ def moe_gemm_a8w4(
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
             WEIGHT_N_LIMIT=weight_n_limit,
+            FC2_STREAMED_PAIR_X=streamed_fc2,
             FC1_EPILOGUE_ROW8=(
                 _GPT_OSS_FC1_EPILOGUE_ROW8
                 and get_arch() == "gfx1250"

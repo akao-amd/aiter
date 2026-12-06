@@ -1017,5 +1017,53 @@
         "num_buffers": 3,
         "num_warps": 4,
         "persistent_iters": 1
+    },
+    "bm16_n2880_k1536_tiny": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n2880_k1536_small": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n2880_k1536_medium": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n2880_k1536_medium2": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n2880_k1536_large": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1
+    },
+    "bm16_n2880_k1536_xlarge": {
+        "block_n": 256,
+        "block_k": 256,
+        "num_buffers": 2,
+        "num_warps": 4,
+        "persistent_iters": 1,
+        "down_row_tiles": {
+            "factor": 2,
+            "block_n": 256,
+            "block_k": 256,
+            "num_buffers": 2
+        }
     }
 }

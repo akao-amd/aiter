@@ -1,5 +1,13 @@
 # AITER Triton ops
 
+`AITER_GPT_OSS_FC2_STREAMED_PAIR_X=1` tests paired gfx1250 FC2 row tiles.
+The wrapper requires M672/N2880/K1536 and the declared zero-weight K1440.
+Each tile reuses its weights across two 16-row input slots. Empty upper
+rows issue no input transfer. The flag is off by default. Other shapes
+use the existing path. Run the tests in
+`op_tests/triton_tests/moe/test_moe_a8w4_fc2_streamed_pair_x.py` and the
+benchmark `op_tests/op_benchmarks/triton/bench_moe_a8w4_fc2_streamed_pair_x.py`.
+
 This folder has the Triton and Gluon kernels of AITER and their Python
 wrappers. Every change in `aiter/ops/triton/` must obey the rules below.
 Coding agents find these rules through [`AGENTS.md`](AGENTS.md). Copilot
