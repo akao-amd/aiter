@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: MIT
-# BRIEF v1 + Amendment1
+# BRIEF v1 + Amendment1: unsubmitted private segment-0 hybrid unit draft.
 """Private one-warp unconditional-PV V transport; no production dispatch."""
-
 import triton
 import triton.language as tl
 from aiter.ops.triton._triton_kernels.attention.unified_attention import cdiv_fn
@@ -15,16 +14,16 @@ _zero_v_prefetch_repr = make_kernel_repr(
 
 @triton.jit(repr=_zero_v_prefetch_repr)
 def _kernel_attention_zero_v_prefetch(
-    segm_output_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ, 64] fp32
-    segm_max_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ] fp32
-    segm_expsum_ptr,  # [num_seqs, num_query_heads, NUM_SEGMENTS_PER_SEQ] fp32
-    query_ptr,  # [num_seqs, num_query_heads, 64], one decode token per seq
-    key_cache_ptr,  # [num_blks, 64, num_kv_heads, 64] fp8, contiguous
-    value_cache_ptr,  # [num_blks, 64, num_kv_heads, 64] fp8, contiguous
-    sink_ptr,  # [num_query_heads] or None
-    block_tables_ptr,  # [num_seqs, max_num_blocks_per_seq]
-    seq_lens_ptr,  # [num_seqs]
-    scale,  # float32
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    query_ptr,
+    key_cache_ptr,
+    value_cache_ptr,
+    sink_ptr,
+    block_tables_ptr,
+    seq_lens_ptr,
+    scale,
     q_descale_ptr,
     k_descale_ptr,
     v_descale_ptr,
@@ -51,14 +50,12 @@ def _kernel_attention_zero_v_prefetch(
     """
     HD: tl.constexpr = 64
     TILE: tl.constexpr = 64
-    # split KV only: the reduce normalises (the wrapper routes NUM_SEGMENTS > 1 here)
     tl.static_assert(NUM_SEGMENTS_PER_SEQ > 1)
     pair_idx = tl.program_id(0)
     seq_idx = tl.program_id(1)
     segm_idx = tl.program_id(2)
     RCP_LN2 = 1.4426950408889634
     qk_scale = scale * RCP_LN2
-
     seq_len = tl.load(seq_lens_ptr + seq_idx)
     tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
     segm_tile_start = segm_idx * tiles_per_segment
@@ -71,25 +68,17 @@ def _kernel_attention_zero_v_prefetch(
         )
     num_tiles = cdiv_fn(seq_len, TILE)
     tile_end = tl.minimum(segm_tile_start + tiles_per_segment, num_tiles)
-
-    offs_m = tl.arange(
-        0, 16
-    )  # row m: query head 16 * pair_idx + m, KV head 2 * pair_idx + m // 8
-    offs_d2 = tl.arange(
-        0, 2 * HD
-    )  # both heads' dims, head-major: column c = (c // 64, c % 64)
+    offs_m = tl.arange(0, 16)
+    offs_d2 = tl.arange(0, 2 * HD)
     offs_t = tl.arange(0, TILE)
     q_head = pair_idx * 16 + offs_m
-
-    # block-diagonal Q [16, 128]: row m holds its query in its own KV head's 64 columns
-    own = (offs_d2[None, :] // HD) == (offs_m[:, None] // 8)
+    own = offs_d2[None, :] // HD == offs_m[:, None] // 8
     q_off = (
         seq_idx * query_stride_0
         + q_head[:, None] * query_stride_1
-        + (offs_d2[None, :] % HD)
+        + offs_d2[None, :] % HD
     )
     Q = tl.load(query_ptr + q_off, mask=own, other=0.0)
-
     if USE_SINKS:
         if segm_idx == 0:
             M = tl.load(sink_ptr + q_head).to(tl.float32) * RCP_LN2
@@ -99,7 +88,6 @@ def _kernel_attention_zero_v_prefetch(
         M = tl.full([16], float("-inf"), dtype=tl.float32)
     L = tl.full([16], 1.0, dtype=tl.float32)
     acc = tl.zeros([16, 2 * HD], dtype=tl.float32)
-
     if q_descale_ptr is not None:
         qk_scale = qk_scale * tl.load(q_descale_ptr)
     if k_descale_ptr is not None:
@@ -107,65 +95,81 @@ def _kernel_attention_zero_v_prefetch(
     out_factor: tl.float32 = 1.0
     if v_descale_ptr is not None:
         out_factor = tl.load(v_descale_ptr)
-
-    # in-page offsets of the two heads (adjacent in NHD: 128 contiguous bytes a token)
     kv_head0 = pair_idx * 2
-    k_off_page = (
-        kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
-    )  # [128, 64]
-    v_off_page = (
-        kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
-    )  # [64, 128]
+    k_off_page = kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
+    v_off_page = kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
     block_table_offset = seq_idx * block_table_stride
-
-    prefetch_v = segm_idx != 0
-    for j in tl.range(segm_tile_start, tile_end, num_stages=2):
-        page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
-        K = tl.load(
-            key_cache_ptr + page * stride_k_cache_0 + k_off_page, cache_modifier=".cg"
-        ).to(Q.dtype)
-        V = tl.zeros([TILE, 2 * HD], Q.dtype)
-        if prefetch_v:
+    if segm_idx == 0:
+        prefetch_v = False
+        for j in tl.range(segm_tile_start, tile_end, num_stages=2):
+            page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
+            K = tl.load(
+                key_cache_ptr + page * stride_k_cache_0 + k_off_page,
+                cache_modifier=".cg",
+            ).to(Q.dtype)
+            V = tl.zeros([TILE, 2 * HD], Q.dtype)
+            if prefetch_v:
+                V = tl.load(
+                    value_cache_ptr + page * stride_v_cache_0 + v_off_page,
+                    cache_modifier=".cg",
+                ).to(Q.dtype)
+            S = qk_scale * tl.dot(Q, K)
+            if (j + 1) * TILE > seq_len:
+                S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
+            m_j = tl.maximum(M, tl.max(S, axis=1))
+            m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+            P = tl.math.exp2(S - m_j[:, None])
+            l_j = tl.sum(P, axis=1)
+            alpha = tl.math.exp2(M - m_j)
+            acc = acc * alpha[:, None]
+            L = L * alpha + l_j
+            M = m_j
+            P8 = P.to(Q.dtype)
+            raw_nonzero = tl.reduce_or(
+                tl.reduce_or(P8.to(tl.uint8, bitcast=True).to(tl.int32), axis=1), axis=0
+            )
+            need_v = True
+            if (j + 1) * TILE <= seq_len and raw_nonzero == 0:
+                finite_words = tl.load(
+                    v_finite_bits_ptr
+                    + page * (num_query_heads // 8)
+                    + kv_head0
+                    + tl.arange(0, 2)
+                )
+                need_v = (not ownership_ok) | (
+                    tl.sum((finite_words != -1).to(tl.int32), axis=0) != 0
+                )
+            if need_v and (not prefetch_v):
+                V = tl.load(
+                    value_cache_ptr + page * stride_v_cache_0 + v_off_page,
+                    cache_modifier=".cg",
+                ).to(Q.dtype)
+            acc = tl.dot(P8, V, acc=acc)
+            prefetch_v = need_v
+    else:
+        for j in range(segm_tile_start, tile_end):
+            page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
+            K = tl.load(
+                key_cache_ptr + page * stride_k_cache_0 + k_off_page,
+                cache_modifier=".cg",
+            ).to(Q.dtype)
             V = tl.load(
                 value_cache_ptr + page * stride_v_cache_0 + v_off_page,
                 cache_modifier=".cg",
             ).to(Q.dtype)
-        S = qk_scale * tl.dot(Q, K)  # [16, 64]
-        if (j + 1) * TILE > seq_len:
-            S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
-        m_j = tl.maximum(M, tl.max(S, axis=1))
-        m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
-        P = tl.math.exp2(S - m_j[:, None])
-        l_j = tl.sum(P, axis=1)
-        alpha = tl.math.exp2(M - m_j)
-        acc = acc * alpha[:, None]
-        L = L * alpha + l_j
-        M = m_j
-        P8 = P.to(Q.dtype)
-        raw_nonzero = tl.reduce_or(
-            tl.reduce_or(P8.to(tl.uint8, bitcast=True).to(tl.int32), axis=1), axis=0
-        )
-        need_v = True
-        if (j + 1) * TILE <= seq_len and raw_nonzero == 0:
-            finite_words = tl.load(
-                v_finite_bits_ptr
-                + page * (num_query_heads // 8)
-                + kv_head0
-                + tl.arange(0, 2)
-            )
-            need_v = (not ownership_ok) | (
-                tl.sum((finite_words != -1).to(tl.int32), axis=0) != 0
-            )
-        if need_v and not prefetch_v:
-            V = tl.load(
-                value_cache_ptr + page * stride_v_cache_0 + v_off_page,
-                cache_modifier=".cg",
-            ).to(Q.dtype)
-        acc = tl.dot(P8, V, acc=acc)
-        prefetch_v = need_v
-
+            S = qk_scale * tl.dot(Q, K)
+            if (j + 1) * TILE > seq_len:
+                S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
+            m_j = tl.maximum(M, tl.max(S, axis=1))
+            m_j = tl.where(m_j > float("-inf"), m_j, 0.0)
+            P = tl.math.exp2(S - m_j[:, None])
+            l_j = tl.sum(P, axis=1)
+            alpha = tl.math.exp2(M - m_j)
+            acc = acc * alpha[:, None]
+            L = L * alpha + l_j
+            M = m_j
+            acc = tl.dot(P.to(V.dtype), V, acc=acc)
     acc = acc * out_factor
-    # keep each row's own head half: [16, 2, 64] -> [16, 64]
     acc3 = tl.reshape(acc, (16, 2, HD))
     sel = tl.arange(0, 2)[None, :, None] == (offs_m // 8)[:, None, None]
     out = tl.sum(tl.where(sel, acc3, 0.0), axis=1)
