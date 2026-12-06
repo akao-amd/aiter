@@ -44,6 +44,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "WEIGHT_K_LIMIT",
         "WEIGHT_N_LIMIT",
         "FC1_EPILOGUE_ROW8",
+        "FC2_EARLY_PADDING_EXIT",
     ],
 )
 
@@ -1100,9 +1101,23 @@ def _moe_gemm_a8w4_decode(
     WEIGHT_K_LIMIT: gl.constexpr = 0,
     WEIGHT_N_LIMIT: gl.constexpr = 0,
     FC1_EPILOGUE_ROW8: gl.constexpr = False,
+    FC2_EARLY_PADDING_EXIT: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if FC2_EARLY_PADDING_EXIT:
+        gl.static_assert(not APPLY_SWIGLU and ROW_TILE_FACTOR == 1)
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and BLOCK_K == 256)
+        gl.static_assert(NUM_BUFFERS == 2 and num_warps == 4 and XCD_SWIZZLE == 1)
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and PRESHUFFLED and not CLAMP_BOUNDS)
+        gl.static_assert(ExptOffsSum is not None and ExptData is not None)
+        gl.static_assert(not is_x_microscaled and GatherIndx is None)
+        gl.static_assert(not HAS_MX_OUT and not EP_SCATTER)
+        gl.static_assert(not SPARSE_ROW_WMMA and not SPARSE_ROW_EPILOGUE)
+        gl.static_assert(not FC1_EPILOGUE_ROW8 and WEIGHT_N_LIMIT == 0)
+        gl.static_assert(
+            X.dtype.element_ty == gl.float8e4nv and Y.dtype.element_ty == gl.bfloat16
+        )
     if FC1_EPILOGUE_ROW8:
         gl.static_assert(APPLY_SWIGLU and ZERO_PAD_N and ROW_TILE_FACTOR == 2)
         gl.static_assert(BLOCK_M == 32 and BLOCK_N == 128 and BLOCK_K == 128)
@@ -1168,11 +1183,11 @@ def _moe_gemm_a8w4_decode(
 
     index_type: tl.constexpr = gl.int64 if UPCAST_INDICES else gl.int32
 
-    if XCD_SWIZZLE != 1:
+    if XCD_SWIZZLE != 1 or FC2_EARLY_PADDING_EXIT:
         padding_m = grid_m - gl.load(ExptOffsSum)
         unpadded_m = grid_m - padding_m
         total_actual_tiles = unpadded_m * grid_n
-        if padding_m > 0 and pid >= total_actual_tiles:
+        if (FC2_EARLY_PADDING_EXIT or padding_m > 0) and pid >= total_actual_tiles:
             return
         pid = remap_xcd(pid, total_actual_tiles, XCD_SWIZZLE)
     else:
