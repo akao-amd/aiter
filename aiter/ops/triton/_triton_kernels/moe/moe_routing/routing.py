@@ -666,3 +666,87 @@ def _ep_scatter_atomic_expt_data_kernel(
         # Last statement in the branch on purpose: stage2 early-returns for empty
         # experts, so nothing may follow it.
         _expt_data_compute_stage2(pid, Hist, tile_start, MDTileInfo, tile_dim_log2)
+
+
+_ep_key_sort_tile_loop_repr = make_kernel_repr(
+    "_ep_key_sort_tile_loop_kernel",
+    ["N_EXPTS", "TOPK", "N_BINS", "BLOCK_GATES", "BLOCK_MAP", "tile_dim_log2"],
+)
+
+
+@triton.jit(
+    repr=_ep_key_sort_tile_loop_repr, do_not_specialize=["max_num_tiles", "e_map_numel"]
+)
+def _ep_key_sort_tile_loop_kernel(
+    DispatchIds,
+    DispatchWeights,
+    ExpertMap,
+    NumLocalTokens,
+    GateValid,
+    Hist,
+    GatherIndx,
+    ScatterIndx,
+    GateScal,
+    TokenStart,
+    TileStart,
+    MDTileInfo,
+    n_gates,
+    e_map_numel,
+    max_num_tiles,
+    N_EXPTS: tl.constexpr,
+    TOPK: tl.constexpr,
+    N_BINS: tl.constexpr,
+    BLOCK_GATES: tl.constexpr,
+    BLOCK_MAP: tl.constexpr,
+    tile_dim_log2: tl.constexpr,
+):
+    # One CTA loads each gate and computes one live-only histogram.
+    gates = tl.arange(0, BLOCK_GATES)
+    mask = gates < n_gates
+    ids = tl.load(DispatchIds + gates, mask=mask, other=0)
+    ids = tl.minimum(tl.maximum(ids, 0), e_map_numel - 1)
+    local = tl.load(ExpertMap + ids, mask=mask, other=-1)
+    valid = mask & (local >= 0)
+    if NumLocalTokens is not None:
+        rows = tl.load(NumLocalTokens)
+        valid = valid & (gates // TOPK < rows)
+
+    # Gate index makes each live key unique and gives stable expert runs.
+    key = tl.where(valid, local * BLOCK_GATES + gates, 2147483647)
+    ordered = tl.sort(key, descending=False)
+    live_sorted = ordered != 2147483647
+    source_gate = ordered % BLOCK_GATES
+    tl.store(GatherIndx + gates, source_gate, mask=live_sorted)
+    tl.store(ScatterIndx + source_gate, gates, mask=live_sorted)
+    weights = tl.load(DispatchWeights + source_gate, mask=live_sorted, other=0.0)
+    tl.store(GateScal + gates, weights, mask=live_sorted)
+    tl.store(ScatterIndx + gates, 0, mask=mask & ~valid)
+    tl.store(GateValid + gates, valid.to(tl.int32), mask=mask)
+
+    hist = tl.histogram(local, N_BINS, mask=valid)
+    bins = tl.arange(0, N_BINS)
+    raw_start = tl.cumsum(hist, 0) - hist
+    tiles = (hist + (1 << tile_dim_log2) - 1) >> tile_dim_log2
+    tile_start = tl.cumsum(tiles, 0) - tiles
+    total_rows = tl.sum(hist, 0)
+    total_tiles = tl.sum(tiles, 0)
+    tl.store(Hist + bins, hist)
+    tl.store(TokenStart + bins, raw_start, mask=bins < N_EXPTS)
+    tl.store(TileStart + bins, tile_start, mask=bins < N_EXPTS)
+    tl.store(TokenStart + N_EXPTS, total_rows)
+    tl.store(TileStart + N_EXPTS, total_tiles)
+
+    # Each expert owns its contiguous tile run. Tail writes are disjoint.
+    slots = tl.arange(0, BLOCK_MAP)
+    tl.store(
+        MDTileInfo + slots, -1, mask=(slots >= total_tiles) & (slots < max_num_tiles)
+    )
+    for tile in range(tl.max(tiles, 0)):
+        tile_word = (tile << 16) | bins
+        tl.store(
+            MDTileInfo + tile_start + tile,
+            tile_word,
+            mask=(bins < N_EXPTS)
+            & (tile < tiles)
+            & (tile_start + tile < max_num_tiles),
+        )
