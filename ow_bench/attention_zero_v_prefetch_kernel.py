@@ -40,6 +40,7 @@ def _kernel_attention_zero_v_prefetch(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    v_ownership_enable_ptr=None,
 ):
     """Keep stock split partials; prefetch V when the previous page needed V."""
     tl.static_assert(num_query_heads == 32)
@@ -57,6 +58,11 @@ def _kernel_attention_zero_v_prefetch(
     segm_tile_start = segm_idx * tiles_per_segment
     if segm_tile_start * TILE >= seq_len:
         return
+    ownership_ok = True
+    if v_ownership_enable_ptr is not None:
+        ownership_ok = (
+            tl.load(v_ownership_enable_ptr, cache_modifier=".cg", volatile=True) == 1
+        )
     num_tiles = cdiv_fn(seq_len, TILE)
     tile_end = tl.minimum(segm_tile_start + tiles_per_segment, num_tiles)
     offs_m = tl.arange(0, 16)
@@ -111,7 +117,9 @@ def _kernel_attention_zero_v_prefetch(
             + kv_head0
             + tl.arange(0, 2)
         )
-        finite_ok = tl.sum((finite_words != -1).to(tl.int32), axis=0) == 0
+        finite_ok = ownership_ok and (
+            tl.sum((finite_words != -1).to(tl.int32), axis=0) == 0
+        )
         if prefetch_v:
             V = tl.load(
                 value_cache_ptr + page * stride_v_cache_0 + v_off_page,
