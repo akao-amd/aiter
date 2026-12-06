@@ -43,6 +43,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "ZERO_PAD_N",
         "WEIGHT_K_LIMIT",
         "WEIGHT_N_LIMIT",
+        "FC1_EPILOGUE_ROW8",
     ],
 )
 
@@ -917,6 +918,63 @@ def _pack_fp8x4(out):
 
 
 @gluon.jit
+def _fc1_epilogue_row8(
+    acc, xscale, bias, quant_scale, alpha, limit, ADD_RESIDUAL: gl.constexpr, rows
+):
+    BN: gl.constexpr = acc.shape[1]
+    ROW8_LAYOUT: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 4], [8, 0]],
+        lane_bases=[[1, 0], [2, 0], [4, 0], [0, 64], [0, 8]],
+        warp_bases=[[0, 16], [0, 32]],
+        block_bases=[],
+        shape=[16, BN],
+    )
+    acc = gl.convert_layout(acc, ROW8_LAYOUT)
+    a0, a1 = acc.reshape(2, 8, BN).permute(1, 2, 0).split()
+    a0 = a0 * xscale
+    if bias is not None:
+        bias8 = gl.convert_layout(bias, gl.SliceLayout(0, a0.type.layout))
+        a0 = a0 + bias8[None, :]
+    out0 = _compute_static_fp8_quant(
+        _swiglu(a0, alpha, limit, ADD_RESIDUAL), quant_scale
+    )
+    out1 = gl.full((8, BN // 2), 0, gl.float8e4nv, out0.type.layout)
+    if rows > 8:
+        a1 = a1 * xscale
+        if bias is not None:
+            a1 = a1 + bias8[None, :]
+        out1 = _compute_static_fp8_quant(
+            _swiglu(a1, alpha, limit, ADD_RESIDUAL), quant_scale
+        )
+    return gl.join(out0, out1).permute(2, 0, 1).reshape(16, BN // 2)
+
+
+@gluon.jit
+def _sparse_fc1_epilogue_row8(
+    acc, xscale, bias, quant_scale, alpha, limit, ADD_RESIDUAL: gl.constexpr, rows
+):
+    BN: gl.constexpr = acc.shape[1]
+    ROW8_PARENT: gl.constexpr = gl.DistributedLinearLayout(
+        reg_bases=[[0, 1], [0, 2], [0, 4], [8, 0], [16, 0]],
+        lane_bases=[[1, 0], [2, 0], [4, 0], [0, 64], [0, 8]],
+        warp_bases=[[0, 16], [0, 32]],
+        block_bases=[],
+        shape=[32, BN],
+    )
+    acc = gl.convert_layout(acc, ROW8_PARENT)
+    a0, a1 = acc.reshape(2, 16, BN).permute(1, 2, 0).split()
+    out0 = _fc1_epilogue_row8(
+        a0, xscale, bias, quant_scale, alpha, limit, ADD_RESIDUAL, rows
+    )
+    out1 = gl.full((16, BN // 2), 0, gl.float8e4nv, out0.type.layout)
+    if rows > 16:
+        out1 = _fc1_epilogue_row8(
+            a1, xscale, bias, quant_scale, alpha, limit, ADD_RESIDUAL, rows - 16
+        )
+    return gl.join(out0, out1).permute(2, 0, 1).reshape(32, BN // 2)
+
+
+@gluon.jit
 def _sparse_fc1_epilogue(
     acc, xscale, bias, quant_scale, alpha, limit, ADD_RESIDUAL: gl.constexpr, second
 ):
@@ -1041,9 +1099,25 @@ def _moe_gemm_a8w4_decode(
     ZERO_PAD_N: gl.constexpr = False,
     WEIGHT_K_LIMIT: gl.constexpr = 0,
     WEIGHT_N_LIMIT: gl.constexpr = 0,
+    FC1_EPILOGUE_ROW8: gl.constexpr = False,
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if FC1_EPILOGUE_ROW8:
+        gl.static_assert(APPLY_SWIGLU and ZERO_PAD_N and ROW_TILE_FACTOR == 2)
+        gl.static_assert(BLOCK_M == 32 and BLOCK_N == 128 and BLOCK_K == 128)
+        gl.static_assert(NUM_BUFFERS == 3 and num_warps == 4 and XCD_SWIZZLE == 1)
+        gl.static_assert(
+            SPARSE_ROW_WMMA and SPARSE_ROW_EPILOGUE and PACKED_EPILOGUE_STORE
+        )
+        gl.static_assert(not is_x_microscaled and GatherIndx is None and Gammas is None)
+        gl.static_assert(PRESHUFFLED and not CLAMP_BOUNDS and WEIGHT_K_LIMIT == 0)
+        gl.static_assert(not HAS_MX_OUT and not EP_SCATTER)
+        gl.static_assert(
+            X.dtype.element_ty == gl.float8e4nv and Y.dtype.element_ty == gl.float8e4nv
+        )
+        gl.static_assert(X_static_scale is not None and Quant_static_scale is not None)
+
     if WEIGHT_N_LIMIT:
         gl.static_assert(WEIGHT_N_LIMIT == 2880 and ZERO_PAD_N)
         gl.static_assert(APPLY_SWIGLU and ROW_TILE_FACTOR == 2 and BLOCK_M == 32)
@@ -1757,16 +1831,28 @@ def _moe_gemm_a8w4_decode(
             bias = bias_buffer.reshape((BLOCK_N,)).load(
                 layout=gl.SliceLayout(0, WMMA_LAYOUT)
             )
-        out = _sparse_fc1_epilogue(
-            acc,
-            gl.load(X_static_scale),
-            bias,
-            gl.load(Quant_static_scale),
-            alpha,
-            limit,
-            SWIGLU_ADD_RESIDUAL,
-            M - off_x_m > 16,
-        )
+        if FC1_EPILOGUE_ROW8:
+            out = _sparse_fc1_epilogue_row8(
+                acc,
+                gl.load(X_static_scale),
+                bias,
+                gl.load(Quant_static_scale),
+                alpha,
+                limit,
+                SWIGLU_ADD_RESIDUAL,
+                M - off_x_m,
+            )
+        else:
+            out = _sparse_fc1_epilogue(
+                acc,
+                gl.load(X_static_scale),
+                bias,
+                gl.load(Quant_static_scale),
+                alpha,
+                limit,
+                SWIGLU_ADD_RESIDUAL,
+                M - off_x_m > 16,
+            )
     else:
         # scalar fp8 scale
         if X_static_scale is not None:
