@@ -524,7 +524,8 @@ def unified_attention(
     """Compute causal attention, with optional split partials.
 
     probability_stats is a diagnostic int32 output for gfx1250 FP8 decode_2h.
-    It requires skip_reduce and has shape [sequences, KV head pairs, splits, 7].
+    It requires skip_reduce and has shape [sequences, KV head pairs, splits, 7 or 15].
+    The 15-field form also counts adjacent full pages and conditional V skips.
     Its counters describe rounded P; they do not permit omission of V reads.
     """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
@@ -781,7 +782,8 @@ def unified_attention(
 
         if probability_stats is not None:
             assert split_decode is _unified_attention_decode_2h
-            assert probability_stats.shape == (num_seqs, 2, NUM_SEGMENTS, 7)
+            assert probability_stats.shape[:3] == (num_seqs, 2, NUM_SEGMENTS)
+            assert probability_stats.shape[3] in (7, 15)
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -1220,6 +1222,9 @@ def _unified_attention_decode_2h(
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
         probability_stats_ptr=params.probability_stats,
+        probability_stats_fields=(
+            7 if params.probability_stats is None else params.probability_stats.shape[3]
+        ),
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],

@@ -1338,6 +1338,7 @@ def kernel_unified_attention_decode_2h(
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
     probability_stats_ptr=None,
+    probability_stats_fields: tl.constexpr = 7,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1411,6 +1412,9 @@ def kernel_unified_attention_decode_2h(
     block_table_offset = seq_idx * block_table_stride
 
     if probability_stats_ptr is not None:
+        tl.static_assert(
+            probability_stats_fields == 7 or probability_stats_fields == 15
+        )
         full_pages = 0
         tail_pages = 0
         zero_pair_pages = 0
@@ -1418,6 +1422,15 @@ def kernel_unified_attention_decode_2h(
         zero_second_head_pages = 0
         zero_elements = 0
         live_elements = 0
+        if probability_stats_fields == 15:
+            zero_to_zero = 0
+            zero_to_nonzero = 0
+            nonzero_to_zero = 0
+            nonzero_to_nonzero = 0
+            first_zero = 0
+            previous_zero = False
+            zero_runs = 0
+            predictor_skipped_v_pages = 0
 
     for j in range(segm_tile_start, tile_end):
         page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
@@ -1456,6 +1469,31 @@ def kernel_unified_attention_decode_2h(
             zero_second_head_pages += (full_page & (second_zeros == 512)).to(tl.int32)
             zero_elements += first_zeros + second_zeros
             live_elements += (tl.minimum(TILE, seq_len - j * TILE) * 16).to(tl.int32)
+            if probability_stats_fields == 15:
+                zero_page = first_zeros + second_zeros == 1024
+                consecutive_full = full_page & (j > segm_tile_start)
+                zero_to_zero += (consecutive_full & previous_zero & zero_page).to(
+                    tl.int32
+                )
+                zero_to_nonzero += (consecutive_full & previous_zero & ~zero_page).to(
+                    tl.int32
+                )
+                nonzero_to_zero += (consecutive_full & ~previous_zero & zero_page).to(
+                    tl.int32
+                )
+                nonzero_to_nonzero += (
+                    consecutive_full & ~previous_zero & ~zero_page
+                ).to(tl.int32)
+                first_zero += (full_page & zero_page & (j == segm_tile_start)).to(
+                    tl.int32
+                )
+                zero_runs += (full_page & zero_page & ~previous_zero).to(tl.int32)
+                predictor_skipped_v_pages += (
+                    full_page
+                    & zero_page
+                    & (previous_zero | ((segm_idx == 0) & (j == segm_tile_start)))
+                ).to(tl.int32)
+                previous_zero = tl.where(full_page, zero_page, previous_zero)
         acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
 
     acc = acc * out_factor
@@ -1481,7 +1519,7 @@ def kernel_unified_attention_decode_2h(
     if probability_stats_ptr is not None:
         stats_offset = (
             (seq_idx.to(tl.int64) * 2 + pair_idx) * NUM_SEGMENTS_PER_SEQ + segm_idx
-        ) * 7
+        ) * probability_stats_fields
         tl.store(probability_stats_ptr + stats_offset, full_pages)
         tl.store(probability_stats_ptr + stats_offset + 1, tail_pages)
         tl.store(probability_stats_ptr + stats_offset + 2, zero_pair_pages)
@@ -1489,6 +1527,19 @@ def kernel_unified_attention_decode_2h(
         tl.store(probability_stats_ptr + stats_offset + 4, zero_second_head_pages)
         tl.store(probability_stats_ptr + stats_offset + 5, zero_elements)
         tl.store(probability_stats_ptr + stats_offset + 6, live_elements)
+        if probability_stats_fields == 15:
+            tl.store(probability_stats_ptr + stats_offset + 7, zero_to_zero)
+            tl.store(probability_stats_ptr + stats_offset + 8, zero_to_nonzero)
+            tl.store(probability_stats_ptr + stats_offset + 9, nonzero_to_zero)
+            tl.store(probability_stats_ptr + stats_offset + 10, nonzero_to_nonzero)
+            tl.store(probability_stats_ptr + stats_offset + 11, first_zero)
+            tl.store(
+                probability_stats_ptr + stats_offset + 12, previous_zero.to(tl.int32)
+            )
+            tl.store(probability_stats_ptr + stats_offset + 13, zero_runs)
+            tl.store(
+                probability_stats_ptr + stats_offset + 14, predictor_skipped_v_pages
+            )
 
 
 _reduce_segments_repr = make_kernel_repr(
