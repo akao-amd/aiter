@@ -202,6 +202,7 @@ def topk(
 
     source_quant: Optional (BF16 source, FP32 scale, FP8 output) tuple.
     Fills the supplied output on the primary gfx1250 shape.
+    The output must use storage separate from logits, source and scale.
     The existing return value is unchanged.
     """
     assert len(x.shape) == 2
@@ -256,6 +257,19 @@ def topk(
         assert quant_out.shape == (168, 2944) and quant_out.dtype == torch.float8_e4m3fn
         assert quant_out.is_contiguous()
         assert quant_source.device == quant_scale.device == quant_out.device == x.device
+        out_storage = quant_out.untyped_storage()
+        out_pointer = out_storage.data_ptr()
+        out_end = out_pointer + out_storage.nbytes()
+        for quant_input in (x, quant_source, quant_scale):
+            input_storage = quant_input.untyped_storage()
+            assert (
+                out_storage is not input_storage
+            ), "source_quant output must use separate storage"
+            input_pointer = input_storage.data_ptr()
+            input_end = input_pointer + input_storage.nbytes()
+            assert (
+                out_pointer == 0 or out_end <= input_pointer or input_end <= out_pointer
+            ), "source_quant output must use separate storage"
         source_quant_kwargs = dict(
             QuantSource=quant_source,
             QuantScale=quant_scale,
