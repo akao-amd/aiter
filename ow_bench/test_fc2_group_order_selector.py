@@ -87,13 +87,15 @@ def test_complete_B13_AST_restoration(path):
     )
 
 
-def test_single_config_row_preserves_all_B13_values():
+def test_shape_config_preserves_all_B13_values():
     import json
 
     old = json.loads(blob(PATHS[2]))
     current = json.loads((ROOT / PATHS[2]).read_text())
     entry = current.pop("bm16_n2880_k1536_xlarge")
     assert entry.pop("fc2_row_group") == 8
+    for bucket in ("tiny", "small", "medium", "medium2", "large"):
+        assert current.pop("bm16_n2880_k1536_" + bucket) == old["bm16_any"]
     assert entry == old["bm16_any"] and current == old
 
 
