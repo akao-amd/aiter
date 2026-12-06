@@ -57,7 +57,13 @@ def remap_xcd(pid, GRID_MN, NUM_XCDS: tl.constexpr = 8):
 
 
 @triton.jit
-def pid_grid(pid: int, num_pid_m: int, num_pid_n: int, GROUP_SIZE_M: tl.constexpr = 1):
+def pid_grid(
+    pid: int,
+    num_pid_m: int,
+    num_pid_n: int,
+    GROUP_SIZE_M: tl.constexpr = 1,
+    STATIC_GRID: tl.constexpr = (0, 0),
+):
     """
     Maps 1D pid to 2D grid coords (pid_m, pid_n).
 
@@ -66,10 +72,23 @@ def pid_grid(pid: int, num_pid_m: int, num_pid_n: int, GROUP_SIZE_M: tl.constexp
         - num_pid_m: grid m size
         - num_pid_n: grid n size
         - GROUP_SIZE_M: tl.constexpr: default is 1
+        - STATIC_GRID: optional static (M, N) extent for grouped launches
     """
     if GROUP_SIZE_M == 1:
         pid_m = pid // num_pid_n
         pid_n = pid % num_pid_n
+    elif STATIC_GRID[0] > 0 and STATIC_GRID[1] > 0:
+        tl.static_assert(GROUP_SIZE_M > 1)
+        full_m: tl.constexpr = (STATIC_GRID[0] // GROUP_SIZE_M) * GROUP_SIZE_M
+        group_tiles: tl.constexpr = GROUP_SIZE_M * STATIC_GRID[1]
+        tail_m: tl.constexpr = STATIC_GRID[0] - full_m
+        pid_m = (pid // group_tiles) * GROUP_SIZE_M + pid % GROUP_SIZE_M
+        pid_n = (pid % group_tiles) // GROUP_SIZE_M
+        if tail_m > 0:
+            if pid >= full_m * STATIC_GRID[1]:
+                # Preserve the legacy partial group's row rotation.
+                pid_m = full_m + pid % tail_m
+                pid_n = (pid % group_tiles) // tail_m
     else:
         num_pid_in_group = GROUP_SIZE_M * num_pid_n
         group_id = pid // num_pid_in_group
