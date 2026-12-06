@@ -1,0 +1,90 @@
+{
+  "brief": "v1 + Amendment1",
+  "origin": "benchmark_random_id_kv",
+  "segments": [
+    {
+      "segment": 0,
+      "totals": {
+        "full_pages": 6243552,
+        "tail_pages": 0,
+        "zero_pair_pages": 3687027,
+        "zero_first_head_pages": 4595109,
+        "zero_second_head_pages": 4511762,
+        "zero_elements": 6294303351,
+        "live_elements": 6393397248,
+        "zero_to_zero": 3281282,
+        "zero_to_nonzero": 392550,
+        "nonzero_to_zero": 397758,
+        "nonzero_to_nonzero": 2147770,
+        "first_zero": 7987,
+        "last_zero": 13195,
+        "zero_runs": 405745,
+        "predictor_skipped_v_pages": 3289269
+      },
+      "stock_KV_requested_bytes": 102294355968,
+      "ceiling_V_requested_bytes": 30204125184,
+      "conditional_predictor_V_requested_bytes": 26945691648,
+      "predictor_missed_ceiling_V_requested_bytes": 3258433536,
+      "ceiling_V_requested_pct": 29.52667808324492,
+      "conditional_predictor_V_requested_pct": 26.34132782108646,
+      "mean_zero_run_pages": 9.087054677198733,
+      "predictor_fraction_of_ceiling": 0.8921195857800879
+    },
+    {
+      "segment": 1,
+      "totals": {
+        "full_pages": 6207408,
+        "tail_pages": 24048,
+        "zero_pair_pages": 6436,
+        "zero_first_head_pages": 30505,
+        "zero_second_head_pages": 26649,
+        "zero_elements": 2960886400,
+        "live_elements": 6368232960,
+        "zero_to_zero": 3353,
+        "zero_to_nonzero": 3083,
+        "nonzero_to_zero": 3083,
+        "nonzero_to_nonzero": 6173697,
+        "first_zero": 0,
+        "last_zero": 0,
+        "zero_runs": 3083,
+        "predictor_skipped_v_pages": 3353
+      },
+      "stock_KV_requested_bytes": 102096175104,
+      "ceiling_V_requested_bytes": 52723712,
+      "conditional_predictor_V_requested_bytes": 27467776,
+      "predictor_missed_ceiling_V_requested_bytes": 25255936,
+      "ceiling_V_requested_pct": 0.05164122157004719,
+      "conditional_predictor_V_requested_pct": 0.02690382472410942,
+      "mean_zero_run_pages": 2.0875770353551735,
+      "predictor_fraction_of_ceiling": 0.5209757613424487
+    }
+  ],
+  "combined": {
+    "totals": {
+      "full_pages": 12450960,
+      "tail_pages": 24048,
+      "zero_pair_pages": 3693463,
+      "zero_first_head_pages": 4625614,
+      "zero_second_head_pages": 4538411,
+      "zero_elements": 9255189751,
+      "live_elements": 12761630208,
+      "zero_to_zero": 3284635,
+      "zero_to_nonzero": 395633,
+      "nonzero_to_zero": 400841,
+      "nonzero_to_nonzero": 8321467,
+      "first_zero": 7987,
+      "last_zero": 13195,
+      "zero_runs": 408828,
+      "predictor_skipped_v_pages": 3292622
+    },
+    "stock_KV_requested_bytes": 204390531072,
+    "ceiling_V_requested_bytes": 30256848896,
+    "conditional_predictor_V_requested_bytes": 26973159424,
+    "predictor_missed_ceiling_V_requested_bytes": 3283689472,
+    "ceiling_V_requested_pct": 14.803449424641652,
+    "conditional_predictor_V_requested_pct": 13.196873300602292,
+    "mean_zero_run_pages": 9.034271136027865,
+    "predictor_fraction_of_ceiling": 0.8914728535252688
+  },
+  "source_sha256": "ff4bec128a91ce7cb83d45cd2447ba7c40593c21d5f4e68da728b9b8585f003c"
+}
