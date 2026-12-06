@@ -176,6 +176,8 @@ def topk(
     renorm: bool = False,
     routed_scaling_factor: float = 1.0,
     pop_out=None,
+    *,
+    group_counts=None,
 ):
     # if `pop_out` (a pre-zeroed [n_expts_tot] int32 tensor) is given,
     # _topk atomic-accumulates per-expert popularity into it. Default (None) unchanged.
@@ -201,8 +203,40 @@ def topk(
     assert len(x.shape) == 2
     n_rows, n_cols = x.shape
 
+    group_count_kwargs = {}
+    if group_counts is not None:
+        from aiter.ops.triton.utils._triton.arch_info import get_arch
+
+        assert get_arch() == "gfx1250"
+        assert isinstance(group_counts, tuple) and len(group_counts) == 2
+        count_buffer, group_rows = group_counts
+        assert type(group_rows) is int and group_rows in (8, 32)
+        assert n_rows == 168 and n_cols == 128 and k == 4
+        assert x.dtype in (torch.float32, torch.bfloat16) and x.stride(-1) == 1
+        assert apply_softmax and score_mode == "softmax" and bias is None
+        assert not renorm and routed_scaling_factor == 1.0 and pop_out is None
+        words = 16 if group_rows == 8 else 32
+        assert count_buffer.shape == (triton.cdiv(n_rows, group_rows), words)
+        assert count_buffer.dtype == torch.uint32 and count_buffer.is_contiguous()
+        assert count_buffer.device == x.device
+        count_storage = count_buffer.untyped_storage()
+        input_storage = x.untyped_storage()
+        assert count_storage is not input_storage
+        begin = count_storage.data_ptr()
+        end = begin + count_storage.nbytes()
+        input_begin = input_storage.data_ptr()
+        input_end = input_begin + input_storage.nbytes()
+        assert begin == 0 or end <= input_begin or input_end <= begin
+        group_count_kwargs = dict(
+            GroupCounts=count_buffer,
+            stride_gc=count_buffer.stride(0),
+            GROUP_ROWS=group_rows,
+        )
+
     # BLOCK_M=1 for small n_rows keeps the grid wide enough to overlap with
     BLOCK_M = 1 if n_rows <= 256 else 32
+    if group_counts is not None:
+        BLOCK_M = group_rows
     BLOCK_N = 128
     BLOCK_S = 128
     BLOCK_SP = 128
@@ -286,6 +320,7 @@ def topk(
         ROUTED_SCALING=routed_scaling_factor,
         Pop=pop_out,
         WRITE_POP=pop_out is not None,
+        **group_count_kwargs,
     )
     bitmatrix_shape = [n_rows, n_cols_words * 32]
     bitmatrix = Bitmatrix(

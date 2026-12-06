@@ -162,7 +162,7 @@ def sort_tokens(expt_scal, expt_indx, n_expts_tot, bitmatrix, block_m, HIST_BLOC
     )
 
 
-def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m):
+def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, *, group_counts=None):
     """Sort top4 decode gates for 128 experts in stable token order.
 
     This path supports 17–256 tokens and BM16 expert tiles. It returns the
@@ -179,8 +179,38 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m):
     raw, padded, block_map, _, _, _ = _compute_expt_data_internal(
         128, n_gates, block_m, device
     )
+    sort_kernel = _combined_routing_decode
+    group_kwargs = {}
+    if group_counts is not None:
+        from aiter.ops.triton._gluon_kernels.gfx1250.moe.moe_routing.routing import (
+            _combined_routing_decode_group_counts,
+        )
+
+        count_buffer, group_rows = group_counts
+        assert n_tokens == 168 and type(group_rows) is int
+        assert group_rows in (8, 32) and get_arch() == "gfx1250"
+        words = 16 if group_rows == 8 else 32
+        assert count_buffer.shape == (triton.cdiv(n_tokens, group_rows), words)
+        assert count_buffer.dtype == torch.uint32 and count_buffer.is_contiguous()
+        assert count_buffer.device == expt_scal.device
+        count_storage = count_buffer.untyped_storage()
+        begin = count_storage.data_ptr()
+        end = begin + count_storage.nbytes()
+        for tensor in (expt_scal, expt_indx, bitmatrix.data):
+            storage = tensor.untyped_storage()
+            assert count_storage is not storage
+            input_begin = storage.data_ptr()
+            input_end = input_begin + storage.nbytes()
+            assert begin == 0 or end <= input_begin or input_end <= begin
+        sort_kernel = _combined_routing_decode_group_counts
+        group_kwargs = dict(
+            GroupCounts=count_buffer,
+            stride_gc=count_buffer.stride(0),
+            GROUP_ROWS=group_rows,
+            BLOCK_GROUPS=triton.next_power_of_2(triton.cdiv(n_tokens, group_rows)),
+        )
     config = get_moe_dispatch("MOE-ROUTING-DECODE", get_arch(), "triton")["sort"]
-    _combined_routing_decode[(128,)](
+    sort_kernel[(128,)](
         gather,
         scatter,
         weights,
@@ -199,6 +229,7 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m):
         BLOCK_EXPERT_TILES=triton.next_power_of_2(triton.cdiv(n_tokens, 16)),
         BLOCK_MAP=triton.next_power_of_2(block_map.numel()),
         **config,
+        **group_kwargs,
     )
     return hist, gather, scatter, weights, raw, padded, block_map
 
@@ -333,6 +364,7 @@ def routing(
     num_expert_group: int | None = None,
     topk_group: int | None = None,
     expert_group: torch.Tensor | None = None,
+    group_count_rows: int = 0,
 ):
     """Routing entry point. ``score_mode`` selects the path:
 
@@ -351,6 +383,13 @@ def routing(
     Returns ``(RoutingData, gather_indx, scatter_indx)``.
     """
     num_tokens, n_expts_tot = logits.shape
+
+    if group_count_rows:
+        assert type(group_count_rows) is int and group_count_rows in (8, 32)
+        assert num_tokens == 168 and n_expts_tot == 128 and n_expts_act == 4
+        assert score_mode is None and not sm_first and bias is None
+        assert not use_grouped_topk and not _USE_HERD and _GPT_OSS_FUSED_ROUTING
+        assert get_arch() == "gfx1250"
 
     # block_m heuristic from the raw logits shape and the originally requested
     # n_expts_act.
@@ -371,6 +410,15 @@ def routing(
         from aiter.ops.triton.moe.moe_routing.topk import topk
 
         HIST_BLOCK_M = 32
+        group_counts = None
+        if group_count_rows:
+            words = 16 if group_count_rows == 8 else 32
+            count_buffer = torch.empty(
+                (triton.cdiv(num_tokens, group_count_rows), words),
+                dtype=torch.uint32,
+                device=logits.device,
+            )
+            group_counts = (count_buffer, group_count_rows)
         if sm_first:
             logits = torch.softmax(logits, dim=-1)
         expt_scal, expt_indx, bitmatrix = topk(
@@ -378,6 +426,7 @@ def routing(
             n_expts_act,
             apply_softmax=not sm_first,
             HIST_BLOCK_M=HIST_BLOCK_M,
+            **({"group_counts": group_counts} if group_counts is not None else {}),
         )
         if (
             _GPT_OSS_FUSED_ROUTING
@@ -388,7 +437,11 @@ def routing(
             and get_arch() == "gfx1250"
         ):
             hist, gather, scatter, weights, raw, padded, block_map = sort_tokens_decode(
-                expt_scal, expt_indx, bitmatrix, block_m
+                expt_scal,
+                expt_indx,
+                bitmatrix,
+                block_m,
+                **({"group_counts": group_counts} if group_counts is not None else {}),
             )
             return (
                 RoutingData(

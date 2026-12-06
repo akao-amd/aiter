@@ -163,6 +163,25 @@ def streaming_topk(
     return y_values, y_indices
 
 
+@triton.jit
+def _write_group_counts(
+    selected, live, GroupCounts, pid, stride_gc, GROUP_ROWS: tl.constexpr
+):
+    tl.static_assert(GROUP_ROWS == 8 or GROUP_ROWS == 32)
+    COUNT_BITS: tl.constexpr = 4 if GROUP_ROWS == 8 else 8
+    FIELDS: tl.constexpr = 32 // COUNT_BITS
+    WORDS: tl.constexpr = 128 // FIELDS
+    flat_ids = tl.reshape(selected.to(tl.int32), (GROUP_ROWS * 4,))
+    flat_live = tl.reshape(tl.broadcast_to(live, (GROUP_ROWS, 4)), (GROUP_ROWS * 4,))
+    counts = tl.histogram(flat_ids, 128, mask=flat_live).to(tl.uint32)
+    fields = tl.arange(0, FIELDS)
+    packed = tl.reduce_or(
+        tl.reshape(counts, (WORDS, FIELDS)) << (fields[None, :] * COUNT_BITS), 1
+    )
+    words = tl.arange(0, WORDS)
+    tl.store(GroupCounts + pid * stride_gc + words, packed)
+
+
 _topk_repr = make_kernel_repr(
     "_topk",
     [
@@ -178,6 +197,7 @@ _topk_repr = make_kernel_repr(
         "HAS_BIAS",
         "APPLY_RENORM",
         "WRITE_POP",
+        "GROUP_ROWS",
     ],
 )
 
@@ -214,6 +234,9 @@ def _topk(
     ROUTED_SCALING: tl.constexpr = 1.0,
     Pop=None,  # optional [n_expts_tot] int32 popularity (pre-zeroed)
     WRITE_POP: tl.constexpr = False,  # atomic-accumulate popularity here
+    GroupCounts=None,
+    stride_gc=0,
+    GROUP_ROWS: tl.constexpr = 0,
 ):
     # Backward-compat sanity. APPLY_SOFTMAX = post-selection softmax over the
     # K selected logits (legacy behavior). It only makes sense when no
@@ -302,6 +325,16 @@ def _topk(
     tl.store(Yv_ptrs, y_values, mask=mask)
     Yi_ptrs = Yi + offs_m[:, None] * stride_ym + offs_y_n[None, :]
     tl.store(Yi_ptrs, y_indices, mask=mask)
+
+    if GROUP_ROWS > 0:
+        tl.static_assert(
+            BLOCK_M == GROUP_ROWS
+            and N_EXPTS_PAD == 128
+            and N_EXPTS_ACT == 4
+            and N_EXPTS_ACT_PAD == 4
+        )
+        tl.static_assert(not WRITE_POP)
+        _write_group_counts(y_indices, mask_m, GroupCounts, pid, stride_gc, GROUP_ROWS)
 
     # fold the per-expert popularity histogram into topk via
     # atomics, eliminating a separate _sum_bitmatrix_rows launch downstream.
