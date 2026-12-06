@@ -73,6 +73,7 @@ _MOE_GENERAL_MAX_M = 672
 
 # Bound declared-zero FC1 columns in the primary sparse decode descriptors.
 _FC1_WEIGHT_N_BOUND = os.environ.get("AITER_GPT_OSS_FC1_WEIGHT_N_BOUND", "0") == "1"
+_GPT_OSS_FC2_GROUP_ORDER = os.environ.get("AITER_GPT_OSS_FC2_GROUP_ORDER", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -378,6 +379,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         ret["up_row_tiles"] = cfg["up_row_tiles"]
     if "weight_k_tiles" in cfg:
         ret["weight_k_tiles"] = cfg["weight_k_tiles"]
+    if "fc2_row_group" in cfg:
+        ret["fc2_row_group"] = cfg["fc2_row_group"]
     return ret
 
 
@@ -791,6 +794,49 @@ def moe_gemm_a8w4(
         num_blocks_n = grid_n
         grid_n = triton.cdiv(num_blocks_n, config["persistent_iters"])
     grid = grid_m * grid_n * config["split_k"]
+    # Group FC2 row tiles only for the fixed primary decode grid.
+    fc2_row_group = 1
+    if (
+        _GPT_OSS_FC2_GROUP_ORDER
+        and get_arch() == "gfx1250"
+        and (M, N, K) == (672, 2880, 1536)
+        and not apply_swiglu_matmul
+        and row_tile_factor == 1
+        and weight_k_limit == 1440
+        and config["block_m"] == 16
+        and config["block_n"] == 256
+        and config["block_k"] == 256
+        and config["num_buffers"] == 2
+        and config["num_warps"] == 4
+        and config["num_ctas"] == 1
+        and config["xcd_swizzle"] == 1
+        and config["persistent_iters"] == 1
+        and config["split_k"] == 1
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and expt_hist is not None
+        and expt_hist_sum is not None
+        and expt_block_pid_map is not None
+        and expt_hist.dtype == torch.int32
+        and expt_hist_sum.dtype == torch.int32
+        and expt_block_pid_map.dtype == torch.int32
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and not x_has_mx
+        and x.dtype == torch.float8_e4m3fn
+        and out_dtype == torch.bfloat16
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+        and x_static_scale is not None
+        and quant_static_scale is None
+        and grid_m == 162
+        and grid_n == 12
+        and type(config.get("fc2_row_group")) is int
+        and config["fc2_row_group"] > 1
+    ):
+        fc2_row_group = config["fc2_row_group"]
     # launch kernel
     if use_gluon and config["persistent_iters"] > 1:
         _moe_gemm_a8w4_decode_persistent_gluon[(grid,)](
@@ -934,6 +980,8 @@ def moe_gemm_a8w4(
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
             WEIGHT_N_LIMIT=weight_n_limit,
+            FC2_ROW_GROUP=fc2_row_group,
+            FC2_STATIC_GRID=(grid_m, grid_n) if fc2_row_group > 1 else (0, 0),
             FC1_EPILOGUE_ROW8=(
                 _GPT_OSS_FC1_EPILOGUE_ROW8
                 and get_arch() == "gfx1250"

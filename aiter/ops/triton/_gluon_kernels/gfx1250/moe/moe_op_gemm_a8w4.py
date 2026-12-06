@@ -44,6 +44,8 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "WEIGHT_K_LIMIT",
         "WEIGHT_N_LIMIT",
         "FC1_EPILOGUE_ROW8",
+        "FC2_ROW_GROUP",
+        "FC2_STATIC_GRID",
     ],
 )
 
@@ -1100,9 +1102,24 @@ def _moe_gemm_a8w4_decode(
     WEIGHT_K_LIMIT: gl.constexpr = 0,
     WEIGHT_N_LIMIT: gl.constexpr = 0,
     FC1_EPILOGUE_ROW8: gl.constexpr = False,
+    FC2_ROW_GROUP: gl.constexpr = 1,
+    FC2_STATIC_GRID: gl.constexpr = (0, 0),
 ):
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
+    if FC2_ROW_GROUP > 1:
+        gl.static_assert(not APPLY_SWIGLU and ROW_TILE_FACTOR == 1)
+        gl.static_assert(FC2_STATIC_GRID == (162, 12))
+        gl.static_assert(BLOCK_M == 16 and BLOCK_N == 256 and BLOCK_K == 256)
+        gl.static_assert(NUM_BUFFERS == 2 and num_warps == 4 and XCD_SWIZZLE == 1)
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and PRESHUFFLED and not CLAMP_BOUNDS)
+        gl.static_assert(ExptData is not None and not is_x_microscaled)
+        gl.static_assert(GatherIndx is None and not HAS_MX_OUT and not EP_SCATTER)
+        gl.static_assert(not SPARSE_ROW_WMMA and not SPARSE_ROW_EPILOGUE)
+        gl.static_assert(not FC1_EPILOGUE_ROW8 and WEIGHT_N_LIMIT == 0)
+        gl.static_assert(
+            X.dtype.element_ty == gl.float8e4nv and Y.dtype.element_ty == gl.bfloat16
+        )
     if FC1_EPILOGUE_ROW8:
         gl.static_assert(APPLY_SWIGLU and ZERO_PAD_N and ROW_TILE_FACTOR == 2)
         gl.static_assert(BLOCK_M == 32 and BLOCK_N == 128 and BLOCK_K == 128)
@@ -1177,7 +1194,9 @@ def _moe_gemm_a8w4_decode(
         pid = remap_xcd(pid, total_actual_tiles, XCD_SWIZZLE)
     else:
         unpadded_m = grid_m
-    pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
+    pid_m, pid_n = pid_grid(
+        pid, unpadded_m, grid_n, FC2_ROW_GROUP, STATIC_GRID=FC2_STATIC_GRID
+    )
     # unpack expert data
     expt_data = gl.load(ExptData + pid_m)
     if XCD_SWIZZLE == 1 and expt_data == -1:
