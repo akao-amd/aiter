@@ -453,6 +453,11 @@ def read(root, pin, sgpin, runner):
         and len(cpu["native_reader"]["rejected"]) == 11
     )
     assert cpu["counter_cases"]["segment_cases"] == 32
+    assert (
+        cpu["startup"]["worker_environment_bound_before_start"]
+        is cpu["startup"]["parent_environment_restored"]
+        is True
+    )
     bounded = json.loads((root / "bounded.json").read_text())
     assert bounded["completed"] is True and bounded["nomination_allowed"] is False
     assert len(bounded["bounded_rows"]) == 2

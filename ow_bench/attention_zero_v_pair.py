@@ -16,6 +16,8 @@ from pathlib import Path
 import subprocess
 import time
 import traceback
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 import triton
@@ -35,6 +37,41 @@ GROUPS = (
 NBYTES = 2818572288
 PHASE_COUNT = 54
 PRODUCTION = read.PRODUCTION
+
+
+class LaneProcess:
+    """Bind a spawned child's lane/cache before it imports GPU modules."""
+
+    def __init__(self, process, physical, cache):
+        self.process, self.physical, self.cache = process, physical, cache
+
+    def start(self):
+        with patch.dict(
+            os.environ,
+            HIP_VISIBLE_DEVICES=self.physical,
+            TRITON_CACHE_DIR=str(self.cache),
+        ):
+            self.process.start()
+
+    def __getattr__(self, name):
+        return getattr(self.process, name)
+
+
+class LaneContext:
+    def __init__(self, context):
+        self.context = context
+
+    def Pipe(self):
+        return self.context.Pipe()
+
+    def Process(self, *, target, args):
+        rank, physical, _, directory = args
+        assert rank in (0, 1) and physical.isdigit()
+        return LaneProcess(
+            self.context.Process(target=target, args=args),
+            physical,
+            directory / f"tc{rank}",
+        )
 
 
 def phase_schedule():
@@ -377,9 +414,28 @@ def main():
         sampler = PowerSampler(args.out / "paired_power.jsonl")
     finally:
         os.environ["HIP_VISIBLE_DEVICES"] = original
-    run_workers(
-        worker, ids, GROUPS, phase_schedule(), "group", directory, sampler, result, save
-    )
+    # The immutable coordinator still owns pipes, overlap and timing. Only
+    # its spawn boundary is wrapped: worker-side assignment is too late if
+    # importing this module probes the device architecture in a fresh child.
+    spawn = read.pair.mp.get_context("spawn")
+    with patch.object(
+        read.pair,
+        "mp",
+        SimpleNamespace(
+            get_context=lambda name: LaneContext(spawn) if name == "spawn" else None
+        ),
+    ):
+        run_workers(
+            worker,
+            ids,
+            GROUPS,
+            phase_schedule(),
+            "group",
+            directory,
+            sampler,
+            result,
+            save,
+        )
 
 
 if __name__ == "__main__":

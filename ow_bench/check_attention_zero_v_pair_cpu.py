@@ -9,6 +9,7 @@ import ast
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace as NS
 import tempfile
@@ -422,6 +423,42 @@ def counter_cases():
     )
 
 
+def startup_cases():
+    records = []
+
+    class Process:
+        def start(self):
+            records.append(
+                dict(
+                    hip=os.environ["HIP_VISIBLE_DEVICES"],
+                    cache=os.environ["TRITON_CACHE_DIR"],
+                )
+            )
+
+    class Context:
+        def Process(self, *, target, args):
+            return Process()
+
+    with patch.dict(
+        os.environ, HIP_VISIBLE_DEVICES="6,7", TRITON_CACHE_DIR="parent-cache"
+    ):
+        for rank, physical in enumerate(("6", "7")):
+            p = bench.LaneContext(Context()).Process(
+                target=None, args=(rank, physical, None, Path("/tmp/pair-cpu"))
+            )
+            p.start()
+            assert records[-1] == dict(hip=physical, cache=f"/tmp/pair-cpu/tc{rank}")
+            assert os.environ["HIP_VISIBLE_DEVICES"] == "6,7"
+            assert os.environ["TRITON_CACHE_DIR"] == "parent-cache"
+    return dict(
+        status="pass",
+        worker_environment_bound_before_start=True,
+        parent_environment_restored=True,
+        records=records,
+        process_start_emulated=True,
+    )
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
@@ -432,6 +469,7 @@ def main():
         protocol=bench.cpu_check(),
         counter_restoration=restored_counter(),
         counter_cases=counter_cases(),
+        startup=startup_cases(),
         energy_reader=energy_adversaries(),
         native_reader=native_adversaries(),
         GPU_executed=False,
