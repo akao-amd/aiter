@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import torch
 
-from ow_bench import sparse_fc1_enabled_common as gate
+from ow_bench import sparse_fc1_buffers_common as gate
 from ow_bench import routing_histogram_replay as measured
 from ow_bench.fc1_weight_n_bound_reference import call as candidate_call, reference
 

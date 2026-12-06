@@ -3,12 +3,21 @@
 """Reference ownership and selected frontend flags, without device launches."""
 
 from contextlib import contextmanager
+import importlib
 from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 import pytest
 
 from ow_bench import fc1_weight_n_bound_reference as ref
+
+
+@pytest.mark.parametrize("entrypoint", ("serving", "energy"))
+def test_entrypoint_imports_shared_gate_and_reference(entrypoint):
+    module = importlib.import_module("ow_bench.fc1_weight_n_bound_" + entrypoint)
+    assert module.gate is ref.gate
+    assert module.candidate_call is ref.call
+    assert module.reference is ref.reference
 
 
 @pytest.mark.parametrize("fused", (False, True))
