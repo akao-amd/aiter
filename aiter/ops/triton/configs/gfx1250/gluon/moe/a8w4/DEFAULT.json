@@ -910,6 +910,7 @@
         "persistent_iters": 1
     },
     "bm16_any": {
+        "separate_n_tail": {"block_n": 64},
         "block_n": 256,
         "block_k": 256,
         "num_buffers": 2,

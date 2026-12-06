@@ -44,6 +44,7 @@ _moe_gemm_a8w4_decode_repr = make_kernel_repr(
         "WEIGHT_K_LIMIT",
         "WEIGHT_N_LIMIT",
         "FC1_EPILOGUE_ROW8",
+        "FC2_N_TILE_OFFSET",
     ],
 )
 
@@ -1100,7 +1101,20 @@ def _moe_gemm_a8w4_decode(
     WEIGHT_K_LIMIT: gl.constexpr = 0,
     WEIGHT_N_LIMIT: gl.constexpr = 0,
     FC1_EPILOGUE_ROW8: gl.constexpr = False,
+    FC2_N_TILE_OFFSET: gl.constexpr = 0,
 ):
+
+    if FC2_N_TILE_OFFSET:
+        gl.static_assert(FC2_N_TILE_OFFSET == 44)
+        gl.static_assert(not APPLY_SWIGLU and BLOCK_M == 16 and (BLOCK_N == 64))
+        gl.static_assert(BLOCK_K == 256 and NUM_BUFFERS == 2 and (num_warps == 4))
+        gl.static_assert(ROW_TILE_FACTOR == 1 and XCD_SWIZZLE == 1)
+        gl.static_assert(WEIGHT_K_LIMIT == 1440 and PRESHUFFLED and (not CLAMP_BOUNDS))
+        gl.static_assert(XMxScale is None and GatherIndx is None)
+        gl.static_assert(not HAS_MX_OUT and (not EP_SCATTER))
+        gl.static_assert(X.dtype.element_ty == gl.float8e4nv)
+        gl.static_assert(Y.dtype.element_ty == gl.bfloat16)
+        gl.static_assert(X_static_scale is not None and Quant_static_scale is None)
 
     is_x_microscaled: gl.constexpr = XMxScale is not None
     if FC1_EPILOGUE_ROW8:
@@ -1178,6 +1192,7 @@ def _moe_gemm_a8w4_decode(
     else:
         unpadded_m = grid_m
     pid_m, pid_n = pid_grid(pid, unpadded_m, grid_n, 1)
+    pid_n += FC2_N_TILE_OFFSET
     # unpack expert data
     expt_data = gl.load(ExptData + pid_m)
     if XCD_SWIZZLE == 1 and expt_data == -1:

@@ -34,6 +34,7 @@ from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
+_FC2_SEPARATE_N_TAIL = os.environ.get("AITER_GPT_OSS_FC2_SEPARATE_N_TAIL", "0") == "1"
 _32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
 _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") == "1"
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
@@ -378,6 +379,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         ret["up_row_tiles"] = cfg["up_row_tiles"]
     if "weight_k_tiles" in cfg:
         ret["weight_k_tiles"] = cfg["weight_k_tiles"]
+    if "separate_n_tail" in cfg:
+        ret["separate_n_tail"] = cfg["separate_n_tail"]
     return ret
 
 
@@ -851,124 +854,172 @@ def moe_gemm_a8w4(
             HAS_MX_OUT=out_mx_quant,
         )
     elif use_gluon and block_m == 16:
-        _moe_gemm_a8w4_decode_gluon[(grid,)](
-            y_ptr,
-            stride_y_m,
-            stride_y_n,
-            x,
-            x.stride(0),
-            x.stride(1),
-            x_scales,
-            stride_x_mx_m,
-            stride_x_mx_k,
-            w,
-            w.stride(0),
-            w.stride(1),
-            w.stride(2),
-            w_scales,
-            w_scales.stride(0),
-            w_scales.stride(1),
-            w_scales.stride(2),
-            x_static_scale,
-            quant_static_scale,
-            bias,
-            stride_bias,
-            gammas,
-            num_tokens,
-            N,
-            K,
-            gather_indx,
-            expt_hist,
-            expt_token_offs_raw,
-            expt_hist_sum,
-            expt_block_pid_map,
-            grid_m,
-            grid_n,
-            apply_swiglu_matmul,
-            alpha,
-            limit,
-            reduction_n_matmul,
-            swiglu_add_residual,
-            routing_data.n_expts_act,
-            config["block_m"] * row_tile_factor,
-            config["block_n"],
-            config["block_k"],
-            XCD_SWIZZLE=config["xcd_swizzle"],
-            NUM_BUFFERS=config["num_buffers"],
-            SWIZZLE_MX_SCALE=swizzle_mx_scale,
-            X_SCALE_TDM=X_SCALE_TDM,
-            PRESHUFFLED=preshuffled,
-            CLAMP_BOUNDS=K % config["block_k"] != 0,
-            num_warps=config["num_warps"],
-            UPCAST_INDICES=should_upcast_indices(x, w, y_ptr),
-            waves_per_eu=config["waves_per_eu"],
-            YMxScale=y_scale,
-            stride_y_mx_m=stride_y_mx_m,
-            stride_y_mx_n=stride_y_mx_n,
-            HAS_MX_OUT=out_mx_quant,
-            DstRow=dst_row,
-            EP_SCATTER=fused_ep_scatter,
-            Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
-            ROW_TILE_FACTOR=row_tile_factor,
-            SPARSE_ROW_WMMA=(
-                _GPT_OSS_SPARSE_FC1_WMMA
-                and row_tile_factor == 2
-                and config["num_warps"] == 4
-            ),
-            SPARSE_ROW_EPILOGUE=(
-                _GPT_OSS_SPARSE_FC1_EPILOGUE
-                and row_tile_factor == 2
-                and config["num_warps"] == 4
-                and gammas is None
-            ),
-            PACKED_EPILOGUE_STORE=(
-                _GPT_OSS_SPARSE_FC1_EPILOGUE
-                and row_tile_factor == 2
-                and config["num_warps"] == 4
-                and gammas is None
-                and y_ptr.dtype == torch.float8_e4m3fn
-                and stride_y_n == 1
-                and stride_y_m % 4 == 0
-                and N % 8 == 0
-            ),
-            ZERO_PAD_N=zero_pad_n,
-            WEIGHT_K_LIMIT=weight_k_limit,
-            WEIGHT_N_LIMIT=weight_n_limit,
-            FC1_EPILOGUE_ROW8=(
-                _GPT_OSS_FC1_EPILOGUE_ROW8
-                and get_arch() == "gfx1250"
-                and zero_pad_n
-                and M == 672
-                and N == 3072
-                and K == 2944
-                and apply_swiglu_matmul
-                and routing_data.n_expts_tot == 128
-                and routing_data.n_expts_act == 4
-                and config["num_ctas"] == 1
-                and config["xcd_swizzle"] == 1
-                and config["persistent_iters"] == 1
-                and config["split_k"] == 1
-                and config["block_m"] == 16
-                and row_tile_factor == 2
-                and config["block_n"] == 128
-                and config["block_k"] == 128
-                and config["num_buffers"] == 3
-                and config["num_warps"] == 4
-                and _GPT_OSS_SPARSE_FC1_WMMA
-                and _GPT_OSS_SPARSE_FC1_EPILOGUE
-                and preshuffled
-                and swizzle_mx_scale == "GFX1250_SCALE"
-                and not out_mx_quant
-                and not x_has_mx
-                and x.dtype == torch.float8_e4m3fn
-                and out_dtype == torch.float8_e4m3fn
-                and gather_indx is None
-                and ep_scatter is None
-                and gate_valid is None
-                and x_static_scale is not None
-                and quant_static_scale is not None
-            ),
+        # Keep full tiles and the narrow last tile in distinct launches.
+        tail_config = config.get("separate_n_tail")
+        separate_tail = (
+            _FC2_SEPARATE_N_TAIL
+            and get_arch() == "gfx1250"
+            and (M, N, K) == (672, 2880, 1536)
+            and weight_k_limit == 1440
+            and row_tile_factor == 1
+            and config["block_m"] == 16
+            and config["block_n"] == 256
+            and config["block_k"] == 256
+            and config["num_buffers"] == 2
+            and config["num_warps"] == 4
+            and config["xcd_swizzle"] == 1
+            and not should_upcast_indices(x, w, w_scales, y_ptr)
+            and stride_y_n == 1
+            and stride_y_m == N
+            and expt_hist is not None
+            and expt_token_offs_raw is not None
+            and expt_hist_sum is not None
+            and expt_block_pid_map is not None
+            and expt_hist.dtype == torch.int32
+            and expt_token_offs_raw.dtype == torch.int32
+            and expt_hist_sum.dtype == torch.int32
+            and expt_block_pid_map.dtype == torch.int32
+            and (bias is None or bias.dtype == torch.float32)
+            and (
+                gammas is None
+                or (
+                    gammas.dtype in (torch.float32, torch.bfloat16)
+                    and gammas.stride(0) == 1
+                )
+            )
+            and isinstance(tail_config, dict)
+            and type(tail_config.get("block_n")) is int
+            and tail_config["block_n"] == 64
+            and N % config["block_n"] == tail_config["block_n"]
         )
+        launches = ((grid_n, config["block_n"], 0),)
+        if separate_tail:
+            full_n = N // config["block_n"]
+            tail_n = tail_config["block_n"]
+            launches = (
+                (full_n, config["block_n"], 0),
+                (1, tail_n, full_n * config["block_n"] // tail_n),
+            )
+        for launch_n, launch_width, tile_offset in launches:
+            _moe_gemm_a8w4_decode_gluon[(grid_m * launch_n * config["split_k"],)](
+                y_ptr,
+                stride_y_m,
+                stride_y_n,
+                x,
+                x.stride(0),
+                x.stride(1),
+                x_scales,
+                stride_x_mx_m,
+                stride_x_mx_k,
+                w,
+                w.stride(0),
+                w.stride(1),
+                w.stride(2),
+                w_scales,
+                w_scales.stride(0),
+                w_scales.stride(1),
+                w_scales.stride(2),
+                x_static_scale,
+                quant_static_scale,
+                bias,
+                stride_bias,
+                gammas,
+                num_tokens,
+                N,
+                K,
+                gather_indx,
+                expt_hist,
+                expt_token_offs_raw,
+                expt_hist_sum,
+                expt_block_pid_map,
+                grid_m,
+                launch_n,
+                apply_swiglu_matmul,
+                alpha,
+                limit,
+                reduction_n_matmul,
+                swiglu_add_residual,
+                routing_data.n_expts_act,
+                config["block_m"] * row_tile_factor,
+                launch_width,
+                config["block_k"],
+                XCD_SWIZZLE=config["xcd_swizzle"],
+                NUM_BUFFERS=config["num_buffers"],
+                SWIZZLE_MX_SCALE=swizzle_mx_scale,
+                X_SCALE_TDM=X_SCALE_TDM,
+                PRESHUFFLED=preshuffled,
+                CLAMP_BOUNDS=K % config["block_k"] != 0,
+                num_warps=config["num_warps"],
+                UPCAST_INDICES=should_upcast_indices(x, w, y_ptr),
+                waves_per_eu=config["waves_per_eu"],
+                YMxScale=y_scale,
+                stride_y_mx_m=stride_y_mx_m,
+                stride_y_mx_n=stride_y_mx_n,
+                HAS_MX_OUT=out_mx_quant,
+                DstRow=dst_row,
+                EP_SCATTER=fused_ep_scatter,
+                Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+                ROW_TILE_FACTOR=row_tile_factor,
+                SPARSE_ROW_WMMA=(
+                    _GPT_OSS_SPARSE_FC1_WMMA
+                    and row_tile_factor == 2
+                    and config["num_warps"] == 4
+                ),
+                SPARSE_ROW_EPILOGUE=(
+                    _GPT_OSS_SPARSE_FC1_EPILOGUE
+                    and row_tile_factor == 2
+                    and config["num_warps"] == 4
+                    and gammas is None
+                ),
+                PACKED_EPILOGUE_STORE=(
+                    _GPT_OSS_SPARSE_FC1_EPILOGUE
+                    and row_tile_factor == 2
+                    and config["num_warps"] == 4
+                    and gammas is None
+                    and y_ptr.dtype == torch.float8_e4m3fn
+                    and stride_y_n == 1
+                    and stride_y_m % 4 == 0
+                    and N % 8 == 0
+                ),
+                ZERO_PAD_N=zero_pad_n,
+                WEIGHT_K_LIMIT=weight_k_limit,
+                WEIGHT_N_LIMIT=weight_n_limit,
+                FC2_N_TILE_OFFSET=tile_offset,
+                FC1_EPILOGUE_ROW8=(
+                    _GPT_OSS_FC1_EPILOGUE_ROW8
+                    and get_arch() == "gfx1250"
+                    and zero_pad_n
+                    and M == 672
+                    and N == 3072
+                    and K == 2944
+                    and apply_swiglu_matmul
+                    and routing_data.n_expts_tot == 128
+                    and routing_data.n_expts_act == 4
+                    and config["num_ctas"] == 1
+                    and config["xcd_swizzle"] == 1
+                    and config["persistent_iters"] == 1
+                    and config["split_k"] == 1
+                    and config["block_m"] == 16
+                    and row_tile_factor == 2
+                    and config["block_n"] == 128
+                    and config["block_k"] == 128
+                    and config["num_buffers"] == 3
+                    and config["num_warps"] == 4
+                    and _GPT_OSS_SPARSE_FC1_WMMA
+                    and _GPT_OSS_SPARSE_FC1_EPILOGUE
+                    and preshuffled
+                    and swizzle_mx_scale == "GFX1250_SCALE"
+                    and not out_mx_quant
+                    and not x_has_mx
+                    and x.dtype == torch.float8_e4m3fn
+                    and out_dtype == torch.float8_e4m3fn
+                    and gather_indx is None
+                    and ep_scatter is None
+                    and gate_valid is None
+                    and x_static_scale is not None
+                    and quant_static_scale is not None
+                ),
+            )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
             num_warps=config["num_warps"],
