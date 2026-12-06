@@ -270,7 +270,7 @@ def main():
                         routing_group_counts=mode,
                     )
                 )
-                samples, gpu_ms, count = [], 0.0, 0
+                samples, gpu_ms, completed_calls = [], 0.0, 0
                 while time.monotonic() < deadline:
                     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(
                         enable_timing=True
@@ -282,7 +282,7 @@ def main():
                     end.synchronize()
                     elapsed = start.elapsed_time(end)
                     gpu_ms += elapsed
-                    count += 256
+                    completed_calls += 256
                     samples.append(elapsed * 1000 / 256)
                 finish = time.time()
                 save(
@@ -297,9 +297,13 @@ def main():
                 )
                 for i, result in enumerate(outputs):
                     exact(result, stock[pattern][i % pool])
-                for i, count in enumerate(count_buffers):
-                    gate.exact(count, packed_references[pattern, mode][i % pool])
+                for i, count_buffer in enumerate(count_buffers):
+                    gate.exact(count_buffer, packed_references[pattern, mode][i % pool])
                 graph.reset()
+                assert (
+                    type(completed_calls) is int
+                    and completed_calls == len(samples) * 256
+                )
                 return dict(
                     median_us=statistics.median(samples),
                     samples_us=samples,
@@ -308,7 +312,7 @@ def main():
                     gpu_ms=gpu_ms,
                     calls_per_sample=256,
                     count_replay_poisoned=True,
-                    calls=count,
+                    calls=completed_calls,
                     routing_group_counts=mode,
                     reference_fused_gather_quant=True,
                     reference_kernel_gather=False,
