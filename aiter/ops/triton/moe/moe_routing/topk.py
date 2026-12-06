@@ -1,3 +1,5 @@
+import os
+
 import torch
 import triton
 
@@ -197,6 +199,10 @@ def topk(
 
     renorm: renormalize weights to sum=1 per row before multiplying by
     routed_scaling_factor.
+
+    AITER_GPT_OSS_TOPK_REDUCTIONS=1 selects packed-key reductions for
+    gfx1250 FP32/BF16 logits at (168, 128), top4, with row stride 128 or 256.
+    Other calls keep the original selection and launch.
     """
     assert len(x.shape) == 2
     n_rows, n_cols = x.shape
@@ -225,6 +231,31 @@ def topk(
             "sqrtsoftplus",
             "sigmoid",
         ), "bias only supported with score_mode='sqrtsoftplus' or 'sigmoid'"
+    repeated_top4 = False
+    reduction_config = None
+    if (
+        os.environ.get("AITER_GPT_OSS_TOPK_REDUCTIONS", "0") == "1"
+        and n_rows == 168
+        and n_cols == 128
+        and k == 4
+        and x.dtype in (torch.float32, torch.bfloat16)
+        and x.stride(1) == 1
+        and x.stride(0) in (128, 256)
+        and score_mode == "softmax"
+        and not has_bias
+        and not renorm
+        and routed_scaling_factor == 1.0
+        and pop_out is None
+    ):
+        from aiter.ops.triton.utils._triton.arch_info import get_arch
+        from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
+
+        arch = get_arch()
+        if arch == "gfx1250":
+            reduction_config = get_moe_dispatch("TOPK", arch, "triton").get(
+                "top4_reductions"
+            )
+            repeated_top4 = reduction_config is not None
     dev = x.device
     # scratchpad tensors
     # NOTE: these are not returned
@@ -278,7 +309,8 @@ def topk(
         N_EXPTS_PAD=n_cols_pad,
         N_EXPTS_ACT=k,  # constants
         N_EXPTS_ACT_PAD=k_pow2,
-        num_warps=8,
+        num_warps=reduction_config["num_warps"] if repeated_top4 else 8,
+        REPEATED_TOP4=repeated_top4,
         Bias=bias,
         SCORE_MODE=score_mode,
         HAS_BIAS=has_bias,

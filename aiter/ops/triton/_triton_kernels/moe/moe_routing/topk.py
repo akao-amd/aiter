@@ -65,6 +65,7 @@ def streaming_topk(
     Bias=None,
     SCORE_MODE: tl.constexpr = "softmax",
     HAS_BIAS: tl.constexpr = False,
+    REPEATED_TOP4: tl.constexpr = False,
 ):
     if SCORE_MODE == "sigmoid":
         x_dtype: tl.constexpr = tl.float32
@@ -111,7 +112,18 @@ def streaming_topk(
     # id that does not exist. Zero the whole packed key instead, which is the
     # true minimum.
     x = tl.where(mask_n, x, 0)
-    acc = tl.topk(x, N_EXPTS_ACT_PAD, dim=1)
+    if REPEATED_TOP4:
+        tl.static_assert(N_EXPTS_PAD == 128 and BLOCK_N == 128)
+        tl.static_assert(N_EXPTS_ACT == 4 and N_EXPTS_ACT_PAD == 4)
+        tl.static_assert(SCORE_MODE == "softmax" and not HAS_BIAS)
+        acc = tl.full((x.shape[0], 4), 0, x_ultype)
+        select_slot = tl.arange(0, 4)[None, :]
+        for rank in tl.static_range(4):
+            best = tl.max(x, axis=1, keep_dims=True)
+            acc = tl.where(select_slot == rank, best, acc)
+            x = tl.where(x == best, 0, x)
+    else:
+        acc = tl.topk(x, N_EXPTS_ACT_PAD, dim=1)
 
     # subsequent iterations: full blocks within n_expts_tot, no col mask
     for _i in (tl.static_range if loop_iterations <= 4 else range)(loop_iterations):
@@ -178,6 +190,8 @@ _topk_repr = make_kernel_repr(
         "HAS_BIAS",
         "APPLY_RENORM",
         "WRITE_POP",
+        "REPEATED_TOP4",
+        "num_warps",
     ],
 )
 
@@ -214,6 +228,7 @@ def _topk(
     ROUTED_SCALING: tl.constexpr = 1.0,
     Pop=None,  # optional [n_expts_tot] int32 popularity (pre-zeroed)
     WRITE_POP: tl.constexpr = False,  # atomic-accumulate popularity here
+    REPEATED_TOP4: tl.constexpr = False,
 ):
     # Backward-compat sanity. APPLY_SOFTMAX = post-selection softmax over the
     # K selected logits (legacy behavior). It only makes sense when no
@@ -259,6 +274,7 @@ def _topk(
         Bias=Bias,
         SCORE_MODE=SCORE_MODE,
         HAS_BIAS=HAS_BIAS,
+        REPEATED_TOP4=REPEATED_TOP4,
     )
 
     # Real-entry mask: padded (sentinel) entries are flagged by

@@ -218,6 +218,13 @@ They write the tuned files into `configs/`.
 
 ### Config-aware kernel names in traces
 
+The optional gfx1250 top4 reduction path uses the `TOPK` MoE dispatch table.
+Its `top4_reductions` row supplies `num_warps`. The flag
+`AITER_GPT_OSS_TOPK_REDUCTIONS=1` selects this row only for 168 rows,
+128 experts and top4 with FP32/BF16 softmax scores and row stride 128 or 256.
+The flag is off by default. The wrapper retains its original launch for
+other shapes, score transforms, bias, renormalization and popularity output.
+
 `make_kernel_repr` puts the config values in the kernel name. Then each trace
 row shows the config that the kernel used.
 
