@@ -10,12 +10,14 @@ from aiter.ops.triton._triton_kernels.moe.moe_routing.routing import (
     _combined_routing_fused,
     _ep_gate_prep_scan_kernel,
     _ep_scatter_atomic_expt_data_kernel,
+    _ep_key_sort_kernel,
 )
 from aiter.ops.triton.moe.moe_routing.topk import grouped_topk
 from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
 _GPT_OSS_FUSED_ROUTING = os.environ.get("AITER_GPT_OSS_FUSED_ROUTING", "0") == "1"
+_GPT_OSS_EP_KEY_SORT = os.environ.get("AITER_GPT_OSS_EP_KEY_SORT", "0") == "1"
 
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
@@ -624,6 +626,38 @@ def _ep_sort_scratch(device, n_bins):
     return bufs
 
 
+def _ep_key_sort_inputs_ok(
+    weights, ids, expert_map, local_experts, rows, M, topk, gates, bufs, geometry
+):
+    if not _GPT_OSS_EP_KEY_SORT or geometry is not None:
+        return False
+    if (M, topk, gates, local_experts) != (168, 4, 672, 64):
+        return False
+    if len(bufs) != 6 or tuple(bufs[3:]) != (64, 64, 4):
+        return False
+    if not ids.is_cuda or get_arch() != "gfx1250":
+        return False
+    device = ids.device
+    for tensor, shape, dtype in (
+        (ids, (168, 4), (torch.int32, torch.int64)),
+        (weights, (168, 4), (torch.float32,)),
+        (expert_map, (129,), (torch.int32,)),
+        (bufs[0], (65,), (torch.int32,)),
+        (bufs[1], (65,), (torch.int32,)),
+        (bufs[2], (102,), (torch.int32,)),
+    ):
+        if tuple(tensor.shape) != shape or tensor.dtype not in dtype:
+            return False
+        if tensor.device != device or not tensor.is_contiguous():
+            return False
+    if rows is not None:
+        if tuple(rows.shape) != (1,) or rows.dtype != torch.int32:
+            return False
+        if rows.device != device or not rows.is_contiguous():
+            return False
+    return True
+
+
 def ep_sort_routing(
     dispatch_weights,
     dispatch_ids,
@@ -665,12 +699,66 @@ def ep_sort_routing(
     gains a sixth entry, ``dst_row``: where each sorted row must be delivered for
     a scatter-fused combine. It is None otherwise.
 
+    AITER_GPT_OSS_EP_KEY_SORT=1 selects one key-sort launch for eligible
+    gfx1250 M168/top4/local64 inputs with a 129-entry map and BM16 buffers,
+    including dispatched inputs of these shapes. Scatter geometry stays on
+    the existing path.
+
     SINGLE STREAM ONLY. The histogram and join counter are process-persistent and
     re-armed by the kernel that drains them, so two concurrent calls sharing a
     device would interleave into the same counters. Cheap escape hatch if that is
     ever needed: key _EP_SORT_SCRATCH on the current stream as well as the
     device.
     """
+    if _ep_key_sort_inputs_ok(
+        dispatch_weights,
+        dispatch_ids,
+        expert_map,
+        num_local_experts,
+        num_local_tokens,
+        M,
+        topk,
+        n_gates,
+        expt_data_bufs,
+        ep_scatter_geometry,
+    ):
+        config = get_moe_dispatch("EP-KEY-SORT", get_arch(), "triton")[
+            "M168_E64_K4_BM16"
+        ]
+        device = dispatch_ids.device
+        hist = torch.empty(128, dtype=torch.int32, device=device)
+        gate_valid = torch.empty(n_gates, dtype=torch.int32, device=device)
+        gather = torch.empty(n_gates, dtype=torch.int32, device=device)
+        scatter = torch.empty(n_gates, dtype=torch.int32, device=device)
+        gate_scal = torch.empty(n_gates, dtype=torch.float32, device=device)
+        _ep_key_sort_kernel[(1,)](
+            dispatch_ids,
+            dispatch_weights,
+            expert_map,
+            num_local_tokens,
+            gate_valid,
+            hist,
+            gather,
+            scatter,
+            gate_scal,
+            expt_data_bufs[0],
+            expt_data_bufs[1],
+            expt_data_bufs[2],
+            n_gates,
+            expert_map.numel(),
+            expt_data_bufs[2].numel(),
+            N_EXPTS=num_local_experts,
+            TOPK=topk,
+            N_BINS=128,
+            BLOCK_GATES=triton.next_power_of_2(n_gates),
+            BLOCK_MAP=triton.next_power_of_2(expt_data_bufs[2].numel()),
+            tile_dim_log2=expt_data_bufs[5],
+            num_warps=config["num_warps"],
+            num_stages=config["num_stages"],
+            waves_per_eu=config["waves_per_eu"],
+        )
+        return hist, gather, scatter, gate_scal, gate_valid, None
+
     device = dispatch_ids.device
     sentinel = num_local_experts
     GATE_BLOCK = 256
