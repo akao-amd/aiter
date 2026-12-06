@@ -44,10 +44,10 @@ def compiled():
 
 class ArtifactTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="codexA_req46_artifacts_")
+        directory = tempfile.TemporaryDirectory(prefix="codexA_req47_artifacts_")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        environment = patch.dict(os.environ, CODEXA_REQ46_OUT=directory.name)
+        environment = patch.dict(os.environ, CODEXA_REQ47_OUT=directory.name)
         environment.start()
         self.addCleanup(environment.stop)
 

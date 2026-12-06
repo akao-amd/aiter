@@ -74,7 +74,7 @@ def certificate_guards(f):
 
 def native_record(compiled, role):
     asm = compiled.asm["amdgcn"]
-    root = Path(os.environ["CODEXA_REQ46_OUT"]) / "native"
+    root = Path(os.environ["CODEXA_REQ47_OUT"]) / "native"
     root.mkdir(parents=True, exist_ok=True)
     assert all(suffix in compiled.asm for suffix in ("ttgir", "llir", "amdgcn"))
     payloads = {
@@ -157,6 +157,12 @@ def launch(f, use_candidate, snapshot=True):
                     assert "v_finite_bits_ptr" not in bound
                     bound["v_finite_bits_ptr"] = f["certificate"]
                     bound["num_warps"] = 1
+                    if "ownership_enable" in f:
+                        flag = f["ownership_enable"]
+                        assert flag.shape == (1,) and flag.dtype == torch.int32
+                        assert flag.is_contiguous() and flag.device == call["v"].device
+                        assert "v_ownership_enable_ptr" not in bound
+                        bound["v_ownership_enable_ptr"] = flag
                 compiled = kernel[grid](**bound)
                 kept.update(
                     {
@@ -245,7 +251,7 @@ def write_check(f, key, actual, expected, nonfinite=False):
             stock_nan=int(torch.isnan(reference.float()[live]).sum()),
             candidate_nan=int(torch.isnan(out.float()[live]).sum()),
         )
-    root = Path(os.environ["CODEXA_REQ46_OUT"]) / os.environ["CODEXA_REQ46_PHASE"]
+    root = Path(os.environ["CODEXA_REQ47_OUT"]) / os.environ["CODEXA_REQ47_PHASE"]
     root.mkdir(parents=True, exist_ok=True)
     with (root / f"{key}.json").open("x") as stream:
         json.dump(record, stream, indent=2)
