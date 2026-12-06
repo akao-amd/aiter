@@ -1337,6 +1337,7 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    probability_stats_ptr=None,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1409,6 +1410,15 @@ def kernel_unified_attention_decode_2h(
     )  # [64, 128]
     block_table_offset = seq_idx * block_table_stride
 
+    if probability_stats_ptr is not None:
+        full_pages = 0
+        tail_pages = 0
+        zero_pair_pages = 0
+        zero_first_head_pages = 0
+        zero_second_head_pages = 0
+        zero_elements = 0
+        live_elements = 0
+
     for j in range(segm_tile_start, tile_end):
         page = tl.load(block_tables_ptr + block_table_offset + j).to(tl.int64)
         K = tl.load(
@@ -1428,6 +1438,24 @@ def kernel_unified_attention_decode_2h(
         acc = acc * alpha[:, None]
         L = L * alpha + l_j
         M = m_j
+        if probability_stats_ptr is not None:
+            live = j * TILE + offs_t < seq_len
+            zero_rows = tl.sum(
+                ((P.to(V.dtype).to(tl.float32) == 0) & live[None, :]).to(tl.int32),
+                axis=1,
+            )
+            full_page = (j + 1) * TILE <= seq_len
+            first_zeros = tl.sum(tl.where(offs_m < 8, zero_rows, 0), axis=0)
+            second_zeros = tl.sum(tl.where(offs_m >= 8, zero_rows, 0), axis=0)
+            full_pages += full_page.to(tl.int32)
+            tail_pages += (~full_page).to(tl.int32)
+            zero_pair_pages += (full_page & (first_zeros + second_zeros == 1024)).to(
+                tl.int32
+            )
+            zero_first_head_pages += (full_page & (first_zeros == 512)).to(tl.int32)
+            zero_second_head_pages += (full_page & (second_zeros == 512)).to(tl.int32)
+            zero_elements += first_zeros + second_zeros
+            live_elements += (tl.minimum(TILE, seq_len - j * TILE) * 16).to(tl.int32)
         acc = tl.dot(P.to(V.dtype), V, acc=acc)  # [16, 128]
 
     acc = acc * out_factor
@@ -1450,6 +1478,17 @@ def kernel_unified_attention_decode_2h(
     )
     tl.store(segm_max_ptr + segm_offset, M)
     tl.store(segm_expsum_ptr + segm_offset, L)
+    if probability_stats_ptr is not None:
+        stats_offset = (
+            (seq_idx.to(tl.int64) * 2 + pair_idx) * NUM_SEGMENTS_PER_SEQ + segm_idx
+        ) * 7
+        tl.store(probability_stats_ptr + stats_offset, full_pages)
+        tl.store(probability_stats_ptr + stats_offset + 1, tail_pages)
+        tl.store(probability_stats_ptr + stats_offset + 2, zero_pair_pages)
+        tl.store(probability_stats_ptr + stats_offset + 3, zero_first_head_pages)
+        tl.store(probability_stats_ptr + stats_offset + 4, zero_second_head_pages)
+        tl.store(probability_stats_ptr + stats_offset + 5, zero_elements)
+        tl.store(probability_stats_ptr + stats_offset + 6, live_elements)
 
 
 _reduce_segments_repr = make_kernel_repr(

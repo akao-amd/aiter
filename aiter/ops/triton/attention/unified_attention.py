@@ -223,6 +223,7 @@ class _UAParams(NamedTuple):
     skip_reduce: bool = False
     # NVFP4 KV cache only: PV as an FP8 WMMA (P and the upcast V in e4m3) instead of BF16
     force_fp8_pv_on_fp4_kv_cache: bool = False
+    probability_stats: torch.Tensor | None = None
 
 
 def gfx950_gluon_supported(
@@ -518,7 +519,14 @@ def unified_attention(
     # output_rows[r] (every token still attends and its KV is read as usual).
     output_gate: torch.Tensor | None = None,
     output_rows: torch.Tensor | None = None,
+    probability_stats: torch.Tensor | None = None,
 ):
+    """Compute causal attention, with optional split partials.
+
+    probability_stats is a diagnostic int32 output for gfx1250 FP8 decode_2h.
+    It requires skip_reduce and has shape [sequences, KV head pairs, splits, 7].
+    Its counters describe rounded P; they do not permit omission of V reads.
+    """
     # Not an assert: `python -O` strips it and the kernel would mask causally.
     if not causal:
         raise ValueError("Only causal attention is supported")
@@ -694,7 +702,19 @@ def unified_attention(
         output_scale=output_scale,
         skip_reduce=skip_reduce,
         force_fp8_pv_on_fp4_kv_cache=force_fp8_pv_on_fp4_kv_cache,
+        probability_stats=probability_stats,
     )
+
+    if probability_stats is not None:
+        assert DEVICE_ARCH == "gfx1250" and skip_reduce and not epilogue
+        assert params.all_decode and params.q_dtype == e4m3_dtype
+        assert params.num_query_heads == 32 and params.num_kv_heads == 4
+        assert decode_2h_supported(params, 64, 2)
+        assert 0 < max_seqlen_k <= 1048576
+        assert probability_stats.dtype == torch.int32
+        assert probability_stats.device == q.device
+        assert probability_stats.is_contiguous() and probability_stats.ndim == 4
+        assert not use_2d_kernel(params, backend)
 
     # if batch contains a prefill
     if use_2d_kernel(params, backend):
@@ -758,6 +778,10 @@ def unified_attention(
         NUM_SEGMENTS = _gfx1250_primary_decode_split(
             params, backend, split_decode, TILE_SIZE, NUM_SEGMENTS
         )
+
+        if probability_stats is not None:
+            assert split_decode is _unified_attention_decode_2h
+            assert probability_stats.shape == (num_seqs, 2, NUM_SEGMENTS, 7)
 
         if NUM_SEGMENTS > 1:
             segm_output = torch.empty(
@@ -1195,6 +1219,7 @@ def _unified_attention_decode_2h(
         NUM_SEGMENTS_PER_SEQ=NUM_SEGMENTS,
         USE_SINKS=params.sinks is not None,
         IS_Q_FP8=params.q_dtype == e4m3_dtype,
+        probability_stats_ptr=params.probability_stats,
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],
