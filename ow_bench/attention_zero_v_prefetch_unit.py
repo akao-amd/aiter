@@ -239,10 +239,48 @@ def write_check(f, key, actual, expected, nonfinite=False):
     if not nonfinite:
         record.update(fixtures.relative(out, reference, live))
     else:
+        stock_partial = expected["segm_output_ptr"]
+        candidate_partial = actual["segm_output_ptr"]
+        # A positive producer witness is required even when stock's FP8 clamp
+        # replaces the NaN by a finite boundary value. Output NaN counts alone
+        # could otherwise accept a poison that never reached live attention.
+        affected = (torch.isnan(stock_partial) & partial_mask[:, :, :, None]).any(dim=2)
+        fp8out = reference.dtype == fixtures.FP8
         record.update(
+            output_format="fp8-clamped" if fp8out else "bf16",
+            stock_partial_nan=int(torch.isnan(stock_partial[partial_mask]).sum()),
+            candidate_partial_nan=int(
+                torch.isnan(candidate_partial[partial_mask]).sum()
+            ),
             stock_nan=int(torch.isnan(reference.float()[live]).sum()),
             candidate_nan=int(torch.isnan(out.float()[live]).sum()),
+            affected_output_elements=int(affected.sum()),
+            live_output_bytes_exact=torch.equal(
+                out.view(torch.uint8)[live], reference.view(torch.uint8)[live]
+            ),
         )
+        if fp8out:
+            affected_stock = reference.float()[affected]
+            stock_codes, stock_counts = reference.view(torch.uint8)[affected].unique(
+                return_counts=True
+            )
+            candidate_codes, candidate_counts = out.view(torch.uint8)[affected].unique(
+                return_counts=True
+            )
+            record.update(
+                stock_affected_output_codes={
+                    str(int(code)): int(count)
+                    for code, count in zip(stock_codes, stock_counts)
+                },
+                candidate_affected_output_codes={
+                    str(int(code)): int(count)
+                    for code, count in zip(candidate_codes, candidate_counts)
+                },
+                stock_affected_output_values=affected_stock.unique().tolist(),
+                stock_affected_boundary_only=bool(
+                    (affected_stock.abs() == torch.finfo(fixtures.FP8).max).all()
+                ),
+            )
     root = Path(os.environ["CODEXA_REQ44_OUT"]) / os.environ["CODEXA_REQ44_PHASE"]
     root.mkdir(parents=True, exist_ok=True)
     with (root / f"{key}.json").open("x") as stream:
@@ -267,9 +305,23 @@ def write_check(f, key, actual, expected, nonfinite=False):
                 equal_nan=nonfinite,
             )
     if nonfinite:
-        assert (
-            record["stock_nan"] > 0 and record["candidate_nan"] == record["stock_nan"]
-        )
+        assert record["stock_partial_nan"] > 0
+        assert record["candidate_partial_nan"] == record["stock_partial_nan"]
+        assert record["affected_output_elements"] > 0
+        if record["output_format"] == "fp8-clamped":
+            # Pinned B13 stock uses clamp(propagateNan=none). A NaN reaching
+            # its reduce is saturated to +/-448; this does not waive any
+            # producer, ownership, finite-V or future NaN-propagation contract.
+            assert record["stock_nan"] == record["candidate_nan"] == 0
+            assert record["stock_affected_boundary_only"]
+            assert record["live_output_bytes_exact"]
+            assert (
+                record["stock_affected_output_codes"]
+                == record["candidate_affected_output_codes"]
+            )
+        else:
+            assert record["stock_nan"] > 0
+            assert record["candidate_nan"] == record["stock_nan"]
         torch.testing.assert_close(
             out.float()[live], reference.float()[live], atol=0, rtol=0, equal_nan=True
         )

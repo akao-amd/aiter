@@ -155,8 +155,32 @@ def check_numerics(row, key):
         if name != "segm_output_ptr":
             assert detail["bytes_exact"] is True
     if nonfinite:
-        assert type(row["stock_nan"]) is int and row["stock_nan"] > 0
-        assert row["candidate_nan"] == row["stock_nan"]
+        for field in (
+            "stock_partial_nan",
+            "candidate_partial_nan",
+            "affected_output_elements",
+        ):
+            assert type(row[field]) is int and row[field] > 0
+        assert row["candidate_partial_nan"] == row["stock_partial_nan"]
+        assert type(row["stock_nan"]) is int and type(row["candidate_nan"]) is int
+        assert type(row["live_output_bytes_exact"]) is bool
+        if "fp8-shift4" in key:
+            assert row["output_format"] == "fp8-clamped"
+            assert row["stock_nan"] == row["candidate_nan"] == 0
+            assert row["live_output_bytes_exact"] is True
+            assert row["stock_affected_boundary_only"] is True
+            codes = row["stock_affected_output_codes"]
+            assert type(codes) is dict and set(codes) <= {"126", "254"} and codes
+            assert all(type(count) is int and count > 0 for count in codes.values())
+            assert sum(codes.values()) == row["affected_output_elements"]
+            assert row["candidate_affected_output_codes"] == codes
+            assert set(row["stock_affected_output_values"]) == {
+                448.0 if code == "126" else -448.0 for code in codes
+            }
+        else:
+            assert row["output_format"] == "bf16"
+            assert row["stock_nan"] > 0
+            assert row["candidate_nan"] == row["stock_nan"]
     else:
         assert math.isfinite(row["relative_rms"]) and row["relative_rms"] <= 0.002
         assert math.isfinite(row["max_abs"])
@@ -242,7 +266,7 @@ def read(root, aiter_pin, sglang_pin, runner):
     )
     check_xml(root / "first_test.xml", 1)
     check_xml(root / "pytest.xml", 38)
-    first_owner = {"owner_bounded_bf16_full"}
+    first_owner = {"owner_bounded_fp8-shift4_full"}
     owners = owner_keys()
     sets = (
         (
