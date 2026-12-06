@@ -12,7 +12,10 @@ from triton.experimental.gluon import language as gl
 def raw_dense(A, B, C, Output):
     lane = gl.arange(0, 32, layout=gl.BlockedLayout([1], [32], [1], [0]))
     result = gl.inline_asm_elementwise(
-        asm="v_wmma_f32_16x16x128_fp8_fp8 v[0:7], v[8:23], v[24:39], v[0:7]",
+        # Inline assembly hides the matrix instruction's result dependency
+        # from LLVM. Wait before the compiler consumes/stores its outputs.
+        asm="v_wmma_f32_16x16x128_fp8_fp8 v[0:7], v[8:23], v[24:39], v[0:7]\n"
+        "s_wait_alu depctr_va_vdst(0)",
         constraints="={v0},={v1},={v2},={v3},={v4},={v5},={v6},={v7},{v8},{v9},{v10},{v11},{v12},{v13},{v14},{v15},{v16},{v17},{v18},{v19},{v20},{v21},{v22},{v23},{v24},{v25},{v26},{v27},{v28},{v29},{v30},{v31},{v32},{v33},{v34},{v35},{v36},{v37},{v38},{v39},0,1,2,3,4,5,6,7",
         args=(
             gl.load(A + lane + 0),
@@ -83,7 +86,8 @@ def raw_dense(A, B, C, Output):
 def raw_sparse(A, B, C, Metadata, Output):
     lane = gl.arange(0, 32, layout=gl.BlockedLayout([1], [32], [1], [0]))
     result = gl.inline_asm_elementwise(
-        asm="v_swmmac_f32_16x16x128_fp8_fp8 v[0:7], v[8:15], v[16:31], v[32:33]",
+        asm="v_swmmac_f32_16x16x128_fp8_fp8 v[0:7], v[8:15], v[16:31], v[32:33]\n"
+        "s_wait_alu depctr_va_vdst(0)",
         constraints="={v0},={v1},={v2},={v3},={v4},={v5},={v6},={v7},{v8},{v9},{v10},{v11},{v12},{v13},{v14},{v15},{v16},{v17},{v18},{v19},{v20},{v21},{v22},{v23},{v24},{v25},{v26},{v27},{v28},{v29},{v30},{v31},{v32},{v33},0,1,2,3,4,5,6,7",
         args=(
             gl.load(A + lane + 0),
