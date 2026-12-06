@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # BRIEF v1 + Amendment1
-"""Private speculative-V unit shader; no production certificate or dispatch."""
+"""Private certificate-ready V unit; no production certificate or dispatch."""
 
 import triton
 import triton.language as tl
@@ -90,7 +90,9 @@ def _kernel_attention_zero_v_prefetch(
     k_off_page = kv_head0 * HD + offs_d2[:, None] + offs_t[None, :] * stride_k_cache_1
     v_off_page = kv_head0 * HD + offs_t[:, None] * stride_v_cache_1 + offs_d2[None, :]
     block_table_offset = seq_idx * block_table_stride
-    # The predictor changes V transport only; current P8 and finite words gate PV.
+    # Private words are read after ordered fixture writes and before QK.
+    # The complete finite predicate is made ready before next-K issues;
+    # only a full current page with zero P8 can omit PV/V.
     prefetch_v = segm_idx != 0
     page = tl.load(block_tables_ptr + block_table_offset + segm_tile_start).to(tl.int64)
     K = tl.load(
@@ -103,12 +105,26 @@ def _kernel_attention_zero_v_prefetch(
             mask=has_next,
             other=0,
         ).to(tl.int64)
+        finite_words = tl.load(
+            v_finite_bits_ptr
+            + page * (num_query_heads // 8)
+            + kv_head0
+            + tl.arange(0, 2)
+        )
+        finite_ok = tl.sum((finite_words != -1).to(tl.int32), axis=0) == 0
         if prefetch_v:
             V = tl.load(
                 value_cache_ptr + page * stride_v_cache_0 + v_off_page,
                 cache_modifier=".cg",
             ).to(Q.dtype)
             S = qk_scale * tl.dot(Q, K)
+            if has_next:
+                K_next = tl.load(
+                    key_cache_ptr + next_page * stride_k_cache_0 + k_off_page,
+                    cache_modifier=".cg",
+                ).to(Q.dtype)
+            else:
+                K_next = tl.zeros([2 * HD, TILE], dtype=Q.dtype)
             if (j + 1) * TILE > seq_len:
                 S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
             m_j = tl.maximum(M, tl.max(S, axis=1))
@@ -120,29 +136,23 @@ def _kernel_attention_zero_v_prefetch(
             L = L * alpha + l_j
             M = m_j
             P8 = P.to(Q.dtype)
-            if has_next:
-                K_next = tl.load(
-                    key_cache_ptr + next_page * stride_k_cache_0 + k_off_page,
-                    cache_modifier=".cg",
-                ).to(Q.dtype)
-            else:
-                K_next = tl.zeros([2 * HD, TILE], dtype=Q.dtype)
             raw_nonzero = tl.reduce_or(
                 tl.reduce_or(P8.to(tl.uint8, bitcast=True).to(tl.int32), axis=1), axis=0
             )
             need_v = True
             if (j + 1) * TILE <= seq_len and raw_nonzero == 0:
-                finite_words = tl.load(
-                    v_finite_bits_ptr
-                    + page * (num_query_heads // 8)
-                    + kv_head0
-                    + tl.arange(0, 2)
-                )
-                need_v = tl.sum((finite_words != -1).to(tl.int32), axis=0) != 0
+                need_v = not finite_ok
             if need_v:
                 acc = tl.dot(P8, V, acc=acc)
         else:
             S = qk_scale * tl.dot(Q, K)
+            if has_next:
+                K_next = tl.load(
+                    key_cache_ptr + next_page * stride_k_cache_0 + k_off_page,
+                    cache_modifier=".cg",
+                ).to(Q.dtype)
+            else:
+                K_next = tl.zeros([2 * HD, TILE], dtype=Q.dtype)
             if (j + 1) * TILE > seq_len:
                 S = tl.where((j * TILE + offs_t)[None, :] < seq_len, S, float("-inf"))
             m_j = tl.maximum(M, tl.max(S, axis=1))
@@ -154,25 +164,12 @@ def _kernel_attention_zero_v_prefetch(
             L = L * alpha + l_j
             M = m_j
             P8 = P.to(Q.dtype)
-            if has_next:
-                K_next = tl.load(
-                    key_cache_ptr + next_page * stride_k_cache_0 + k_off_page,
-                    cache_modifier=".cg",
-                ).to(Q.dtype)
-            else:
-                K_next = tl.zeros([2 * HD, TILE], dtype=Q.dtype)
             raw_nonzero = tl.reduce_or(
                 tl.reduce_or(P8.to(tl.uint8, bitcast=True).to(tl.int32), axis=1), axis=0
             )
             need_v = True
             if (j + 1) * TILE <= seq_len and raw_nonzero == 0:
-                finite_words = tl.load(
-                    v_finite_bits_ptr
-                    + page * (num_query_heads // 8)
-                    + kv_head0
-                    + tl.arange(0, 2)
-                )
-                need_v = tl.sum((finite_words != -1).to(tl.int32), axis=0) != 0
+                need_v = not finite_ok
             if need_v:
                 V = tl.load(
                     value_cache_ptr + page * stride_v_cache_0 + v_off_page,

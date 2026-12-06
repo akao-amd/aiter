@@ -72,7 +72,7 @@ def certificate_guards(f):
 
 def native_record(compiled, role):
     asm = compiled.asm["amdgcn"]
-    root = Path(os.environ["CODEXA_REQ42_OUT"]) / "native"
+    root = Path(os.environ["CODEXA_REQ43_OUT"]) / "native"
     root.mkdir(parents=True, exist_ok=True)
     assert all(suffix in compiled.asm for suffix in ("ttgir", "llir", "amdgcn"))
     payloads = {
@@ -241,7 +241,7 @@ def write_check(f, key, actual, expected, nonfinite=False):
             stock_nan=int(torch.isnan(reference.float()[live]).sum()),
             candidate_nan=int(torch.isnan(out.float()[live]).sum()),
         )
-    root = Path(os.environ["CODEXA_REQ42_OUT"]) / os.environ["CODEXA_REQ42_PHASE"]
+    root = Path(os.environ["CODEXA_REQ43_OUT"]) / os.environ["CODEXA_REQ43_PHASE"]
     root.mkdir(parents=True, exist_ok=True)
     with (root / f"{key}.json").open("x") as stream:
         json.dump(record, stream, indent=2)
