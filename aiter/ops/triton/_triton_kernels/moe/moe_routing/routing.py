@@ -666,3 +666,103 @@ def _ep_scatter_atomic_expt_data_kernel(
         # Last statement in the branch on purpose: stage2 early-returns for empty
         # experts, so nothing may follow it.
         _expt_data_compute_stage2(pid, Hist, tile_start, MDTileInfo, tile_dim_log2)
+
+
+_ep_stable_sort_repr = make_kernel_repr(
+    "_ep_stable_sort_kernel",
+    [
+        "N_EXPTS",
+        "TOPK",
+        "N_BINS",
+        "BLOCK_GATES",
+        "BLOCK_TILES",
+        "BLOCK_MAP",
+        "GROUP",
+        "tile_dim_log2",
+    ],
+)
+
+
+@triton.jit(
+    repr=_ep_stable_sort_repr,
+    do_not_specialize=["max_num_tiles", "e_map_numel"],
+)
+def _ep_stable_sort_kernel(
+    DispatchIds,
+    DispatchWeights,
+    ExpertMap,
+    NumLocalTokens,
+    GateValid,
+    Hist,
+    GatherIndx,
+    ScatterIndx,
+    GateScal,
+    TokenStart,
+    TileStart,
+    MDTileInfo,
+    n_gates,
+    e_map_numel,
+    max_num_tiles,
+    N_EXPTS: tl.constexpr,
+    TOPK: tl.constexpr,
+    N_BINS: tl.constexpr,
+    GROUP: tl.constexpr,
+    BLOCK_GATES: tl.constexpr,
+    BLOCK_TILES: tl.constexpr,
+    BLOCK_MAP: tl.constexpr,
+    tile_dim_log2: tl.constexpr,
+):
+    # Each CTA owns GROUP experts and computes its own live-only histogram.
+    pid = tl.program_id(0)
+    gates = tl.arange(0, BLOCK_GATES)
+    mask = gates < n_gates
+    ids = tl.load(DispatchIds + gates, mask=mask, other=0)
+    ids = tl.minimum(tl.maximum(ids, 0), e_map_numel - 1)
+    local = tl.load(ExpertMap + ids, mask=mask, other=-1)
+    valid = mask & (local >= 0)
+    if NumLocalTokens is not None:
+        rows = tl.load(NumLocalTokens)
+        valid = valid & (gates // TOPK < rows)
+
+    # Sentinel/tail bins remain zero, exactly as the B14 live-only histogram.
+    hist = tl.histogram(local, N_BINS, mask=valid)
+    bins = tl.arange(0, N_BINS)
+    n_tiles = (hist + (1 << tile_dim_log2) - 1) >> tile_dim_log2
+    raw_start = tl.cumsum(hist, 0) - hist
+    tile_start = tl.cumsum(n_tiles, 0) - n_tiles
+    # Reuse one gate vector across sequential expert scans.
+    for subexpert in range(GROUP):
+        expert = pid * GROUP + subexpert
+        base = tl.sum(tl.where(bins < expert, hist, 0), 0)
+        first_tile = tl.sum(tl.where(bins < expert, n_tiles, 0), 0)
+
+        owned = valid & (local == expert)
+        slot = tl.cumsum(owned.to(tl.int32), 0) - 1
+        pos = base + slot
+        tl.store(GatherIndx + pos, gates, mask=owned)
+        tl.store(ScatterIndx + gates, pos, mask=owned)
+        weights = tl.load(DispatchWeights + gates, mask=owned, other=0.0)
+        tl.store(GateScal + pos, weights, mask=owned)
+
+        expert_tiles = tl.sum(tl.where(bins == expert, n_tiles, 0), 0)
+        tiles = tl.arange(0, BLOCK_TILES)
+        tile_info = (tiles << 16) | expert
+        tl.store(MDTileInfo + first_tile + tiles, tile_info, mask=tiles < expert_tiles)
+
+    if pid == 0:
+        # Shared metadata and dead slots do not overlap live expert writes.
+        tl.store(GateValid + gates, valid.to(tl.int32), mask=mask)
+        tl.store(ScatterIndx + gates, 0, mask=mask & ~valid)
+        tl.store(Hist + bins, hist)
+        tl.store(TokenStart + bins, raw_start, mask=bins < N_EXPTS)
+        tl.store(TileStart + bins, tile_start, mask=bins < N_EXPTS)
+        rows_total = tl.sum(hist, 0)
+        tiles_total = tl.sum(n_tiles, 0)
+        tl.store(TokenStart + N_EXPTS, rows_total)
+        tl.store(TileStart + N_EXPTS, tiles_total)
+        map_slots = tl.arange(0, BLOCK_MAP)
+        tl.store(
+            MDTileInfo + map_slots,
+            -1,
+            mask=(map_slots >= tiles_total) & (map_slots < max_num_tiles),
+        )
