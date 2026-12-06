@@ -10,15 +10,24 @@ from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
 
 class RoutingGroupCountsAudit:
     def __init__(
-        self, top_kernel, stock_sort_kernel, grouped_sort_kernel, mode, *, bitmap=False
+        self,
+        top_kernel,
+        stock_sort_kernel,
+        grouped_sort_kernel,
+        mode,
+        *,
+        bitmap=False,
+        reductions=False,
     ):
         assert type(mode) is int and mode in (0, 8, 32)
         self.top_kernel = top_kernel
         self.stock_sort_kernel = stock_sort_kernel
         self.grouped_sort_kernel = grouped_sort_kernel
         assert type(bitmap) is bool
+        assert type(reductions) is bool and (not reductions or bitmap)
         self.mode = mode
         self.bitmap = bitmap and bool(mode)
+        self.reductions = reductions and self.bitmap and mode == 8
         self.topk_calls = 0
         self.sort_calls = 0
         self.logits_dtypes = set()
@@ -39,6 +48,9 @@ class RoutingGroupCountsAudit:
             assert kw.get("BITMAP_GROUP_COUNTS", False) is self.bitmap
             if not self.bitmap:
                 assert "BITMAP_GROUP_COUNTS" not in kw
+            assert kw.get("GROUPED_TOP4_REDUCTIONS", False) is self.reductions
+            if not self.reductions:
+                assert "GROUPED_TOP4_REDUCTIONS" not in kw
             assert kw["num_warps"] == 8
             assert kw["BLOCK_M"] == (mode or 1) and kw["BLOCK_N"] == 128
             assert kw["N_EXPTS_PAD"] == 128
@@ -94,6 +106,7 @@ class RoutingGroupCountsAudit:
         return dict(
             group_rows=mode,
             bitmap_group_counts=self.bitmap,
+            group8_reductions=self.reductions,
             topk_calls=self.topk_calls,
             sort_calls=self.sort_calls,
             warps=8,

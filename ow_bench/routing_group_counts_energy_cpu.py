@@ -22,7 +22,7 @@ from unittest.mock import patch
 import torch
 
 
-def check(source, *, expect_legacy_failure=False):
+def check(source, *, expect_legacy_failure=False, group8_reductions=False):
     tree = ast.parse(source.read_text())
     closures = [
         node
@@ -124,7 +124,11 @@ def check(source, *, expect_legacy_failure=False):
                         )
 
                     namespace = dict(
-                        args=NS(output=output, bitmap_counts=True),
+                        args=NS(
+                            output=output,
+                            bitmap_counts=True,
+                            group8_reductions=group8_reductions,
+                        ),
                         front=NS(_FUSED_GATHER_QUANT=True, _KERNEL_GATHER=False),
                         json=json,
                         torch=torch,
@@ -175,6 +179,9 @@ def check(source, *, expect_legacy_failure=False):
                             and result["calls"] == sample_count * 256
                         )
                         assert result["calls_per_sample"] == 256
+                        assert result.get("group8_reductions", False) is (
+                            group8_reductions and mode == 8
+                        )
                         expected_samples = [
                             100.0 * (index + 1) for index in range(sample_count)
                         ]
@@ -232,6 +239,7 @@ def check(source, *, expect_legacy_failure=False):
         source=str(source),
         source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
         actual_measure_cases=len(cases),
+        group8_reductions=group8_reductions,
         serialized_rows=expected_rows,
         legacy_tensor_failures=legacy_failures,
         cases=cases,
@@ -247,11 +255,16 @@ def main():
         default=Path(__file__).with_name("routing_group_counts_energy.py"),
     )
     parser.add_argument("--expect-legacy-failure", action="store_true")
+    parser.add_argument("--group8-reductions", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.output and args.output.exists():
         raise FileExistsError("Preserve earlier evidence")
-    result = check(args.source, expect_legacy_failure=args.expect_legacy_failure)
+    result = check(
+        args.source,
+        expect_legacy_failure=args.expect_legacy_failure,
+        group8_reductions=args.group8_reductions,
+    )
     if args.output:
         with args.output.open("x") as stream:
             json.dump(result, stream, indent=2)

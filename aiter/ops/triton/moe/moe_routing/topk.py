@@ -12,6 +12,9 @@ from aiter.ops.triton.moe.moe_routing.bitmatrix import Bitmatrix
 
 
 _BITMAP_GROUP_COUNTS = os.environ.get("AITER_GPT_OSS_ROUTING_BITMAP_COUNTS", "0") == "1"
+_GROUPED_TOP4_REDUCTIONS = (
+    os.environ.get("AITER_GPT_OSS_GROUPED_TOP4_REDUCTIONS", "0") == "1"
+)
 
 
 def grouped_topk(
@@ -205,6 +208,8 @@ def topk(
     group_counts: optional (uint32 buffer, group rows) for gfx1250 with
         168 rows, 128 experts, and K=4. Group rows must be 8 or 32.
         AITER_GPT_OSS_ROUTING_BITMAP_COUNTS=1 uses membership bits for counts.
+        AITER_GPT_OSS_GROUPED_TOP4_REDUCTIONS=1 uses exact packed-key maxima
+        only for bitmap counts with group rows 8.
 
     renorm: renormalize weights to sum=1 per row before multiplying by
     routed_scaling_factor.
@@ -244,6 +249,8 @@ def topk(
 
         if _BITMAP_GROUP_COUNTS:
             group_count_kwargs["BITMAP_GROUP_COUNTS"] = True
+            if _GROUPED_TOP4_REDUCTIONS and group_rows == 8:
+                group_count_kwargs["GROUPED_TOP4_REDUCTIONS"] = True
 
     # BLOCK_M=1 for small n_rows keeps the grid wide enough to overlap with
     BLOCK_M = 1 if n_rows <= 256 else 32

@@ -20,24 +20,28 @@ def parse_args():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--power-output", type=Path, required=True)
     parser.add_argument("--bitmap-counts", action="store_true")
+    parser.add_argument("--group8-reductions", action="store_true")
     parser.add_argument("--describe", action="store_true")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
+    assert not args.group8_reductions or args.bitmap_counts
+    requested_modes = [0, 8] if args.group8_reductions else [0, 8, 32]
     if args.describe:
         print(
             json.dumps(
                 dict(
                     brief="v1 + Amendment1",
-                    modes=[0, 8, 32],
+                    modes=requested_modes,
                     bitmap_group_counts=args.bitmap_counts,
+                    group8_reductions=args.group8_reductions,
                     patterns=["random", "skewed", "concentrated"],
                     pool=4,
                     calls=32,
-                    triples=18,
-                    phases=54,
+                    triples=len(requested_modes) * 6,
+                    phases=len(requested_modes) * 18,
                     seconds=8,
                     operation="full_frontend",
                     exclusive="gpus: 1x",
@@ -87,7 +91,7 @@ def main():
     original_routing, original_preprocess = route.routing, front._gather_pad_static_fp8
     patterns, modes, pool, calls = (
         ["random", "skewed", "concentrated"],
-        [0, 8, 32],
+        requested_modes,
         4,
         32,
     )
@@ -145,6 +149,7 @@ def main():
                 grouped_sort_kernel,
                 mode,
                 bitmap=args.bitmap_counts,
+                reductions=args.group8_reductions,
             ),
             [],
         )
@@ -172,7 +177,11 @@ def main():
 
         with patch.object(
             top, "_BITMAP_GROUP_COUNTS", args.bitmap_counts
-        ), patch.object(front, "_ROUTING_GROUP_COUNTS", mode), patch.object(
+        ), patch.object(
+            top, "_GROUPED_TOP4_REDUCTIONS", args.group8_reductions
+        ), patch.object(
+            front, "_ROUTING_GROUP_COUNTS", mode
+        ), patch.object(
             moe, "_moe_gemm_a8w4_decode_gluon", ga
         ), patch.object(
             top, "_topk", TopLaunch(ta)
@@ -192,6 +201,8 @@ def main():
             reference_kernel_gather=False,
             bitmap_group_counts=args.bitmap_counts
             and bool(row.get("routing_group_counts", 0)),
+            group8_reductions=args.group8_reductions
+            and row.get("routing_group_counts", 0) == 8,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("a") as stream:
@@ -283,6 +294,7 @@ def main():
                         phase=phase,
                         epoch_s=begin,
                         routing_group_counts=mode,
+                        group8_reductions=args.group8_reductions and mode == 8,
                     )
                 )
                 samples, gpu_ms, completed_calls = [], 0.0, 0
@@ -308,6 +320,7 @@ def main():
                         epoch_s=finish,
                         begin_epoch_s=begin,
                         routing_group_counts=mode,
+                        group8_reductions=args.group8_reductions and mode == 8,
                     )
                 )
                 for i, result in enumerate(outputs):
@@ -330,6 +343,7 @@ def main():
                     calls=completed_calls,
                     routing_group_counts=mode,
                     bitmap_group_counts=args.bitmap_counts and bool(mode),
+                    group8_reductions=args.group8_reductions and mode == 8,
                     reference_fused_gather_quant=True,
                     reference_kernel_gather=False,
                     **audit(),

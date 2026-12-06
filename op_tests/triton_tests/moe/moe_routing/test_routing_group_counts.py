@@ -23,6 +23,13 @@ def bitmap_method(request, monkeypatch):
     return request.param
 
 
+@pytest.fixture(autouse=True, params=[False, True])
+def grouped_reductions(request, monkeypatch):
+    mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.topk")
+    monkeypatch.setattr(mod, "_GROUPED_TOP4_REDUCTIONS", request.param)
+    return request.param
+
+
 def stages(result):
     values, ids, bitmap = result
     return values, ids, bitmap.data, bitmap.scratchpad, bitmap.scratchpad_partials
@@ -34,11 +41,14 @@ def stages(result):
 @pytest.mark.parametrize(
     "pattern", ["random", "uniform", "tied", "skewed", "concentrated"]
 )
-def test_group_counts_exact(monkeypatch, bitmap_method, group, dtype, stride, pattern):
+def test_group_counts_exact(
+    monkeypatch, bitmap_method, grouped_reductions, group, dtype, stride, pattern
+):
     assert get_arch() == "gfx1250"
     top_module = importlib.import_module("aiter.ops.triton.moe.moe_routing.topk")
     kernel = top_module._topk
     witnessed = []
+    reduction_witnesses = []
 
     class Witness:
         def __getitem__(self, grid):
@@ -49,6 +59,15 @@ def test_group_counts_exact(monkeypatch, bitmap_method, group, dtype, stride, pa
                 assert kw.get("BITMAP_GROUP_COUNTS", False) is expected_method
                 if not expected_method:
                     assert "BITMAP_GROUP_COUNTS" not in kw
+                expected_reductions = (
+                    grouped_reductions
+                    and expected_method
+                    and kw.get("GROUP_ROWS", 0) == 8
+                )
+                assert kw.get("GROUPED_TOP4_REDUCTIONS", False) is expected_reductions
+                if not expected_reductions:
+                    assert "GROUPED_TOP4_REDUCTIONS" not in kw
+                reduction_witnesses.append(expected_reductions)
                 witnessed.append(expected_method)
                 return launch(*pos, **kw)
 
@@ -121,6 +140,43 @@ def test_group_counts_exact(monkeypatch, bitmap_method, group, dtype, stride, pa
         assert any(witnessed) and not all(witnessed)
     else:
         assert not any(witnessed)
+    if grouped_reductions and bitmap_method and group == 8:
+        assert any(reduction_witnesses) and not all(reduction_witnesses)
+    else:
+        assert not any(reduction_witnesses)
+
+
+@pytest.mark.parametrize("rows", [257, 512])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("pattern", ["random", "tied"])
+def test_grouped_reductions_generic_rows_unchanged(monkeypatch, rows, dtype, pattern):
+    assert get_arch() == "gfx1250"
+    mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.topk")
+    logits = make_logits(rows, pattern, dtype)
+    with monkeypatch.context() as stock_flags:
+        stock_flags.setattr(mod, "_GROUPED_TOP4_REDUCTIONS", False)
+        expected = stages(topk(logits, 4))
+    kernel = mod._topk
+    launches = []
+
+    class Witness:
+        def __getitem__(self, grid):
+            launch = kernel[grid]
+
+            def checked(*pos, **kw):
+                assert kw["BLOCK_M"] == 32
+                assert "GROUPED_TOP4_REDUCTIONS" not in kw
+                assert "BITMAP_GROUP_COUNTS" not in kw
+                launches.append(kw)
+                return launch(*pos, **kw)
+
+            return checked
+
+    monkeypatch.setattr(mod, "_topk", Witness())
+    actual = stages(topk(logits, 4))
+    for a, b in zip(actual, expected, strict=True):
+        exact(a, b)
+    assert len(launches) == 1
 
 
 @pytest.mark.parametrize(

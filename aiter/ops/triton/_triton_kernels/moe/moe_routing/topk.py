@@ -65,6 +65,7 @@ def streaming_topk(
     Bias=None,
     SCORE_MODE: tl.constexpr = "softmax",
     HAS_BIAS: tl.constexpr = False,
+    GROUPED_TOP4_REDUCTIONS: tl.constexpr = False,
 ):
     if SCORE_MODE == "sigmoid":
         x_dtype: tl.constexpr = tl.float32
@@ -111,7 +112,27 @@ def streaming_topk(
     # id that does not exist. Zero the whole packed key instead, which is the
     # true minimum.
     x = tl.where(mask_n, x, 0)
-    acc = tl.topk(x, N_EXPTS_ACT_PAD, dim=1)
+    if (
+        (
+            N_EXPTS_PAD == 128
+            and BLOCK_N == 128
+            and N_EXPTS_ACT == 4
+            and N_EXPTS_ACT_PAD == 4
+            and SCORE_MODE == "softmax"
+            and not HAS_BIAS
+        )
+        and x.shape[0] == 8
+        and GROUPED_TOP4_REDUCTIONS
+    ):
+        # Packed keys include expert IDs, so each maximum is unique.
+        acc = tl.full((x.shape[0], 4), 0, x_ultype)
+        select_slot = tl.arange(0, 4)[None, :]
+        for rank in tl.static_range(4):
+            best = tl.max(x, axis=1, keep_dims=True)
+            acc = tl.where(select_slot == rank, best, acc)
+            x = tl.where(x == best, 0, x)
+    else:
+        acc = tl.topk(x, N_EXPTS_ACT_PAD, dim=1)
 
     # subsequent iterations: full blocks within n_expts_tot, no col mask
     for _i in (tl.static_range if loop_iterations <= 4 else range)(loop_iterations):
@@ -226,6 +247,7 @@ _topk_repr = make_kernel_repr(
         "WRITE_POP",
         "GROUP_ROWS",
         "BITMAP_GROUP_COUNTS",
+        "GROUPED_TOP4_REDUCTIONS",
     ],
 )
 
@@ -266,7 +288,22 @@ def _topk(
     stride_gc=0,
     GROUP_ROWS: tl.constexpr = 0,
     BITMAP_GROUP_COUNTS: tl.constexpr = False,
+    GROUPED_TOP4_REDUCTIONS: tl.constexpr = False,
 ):
+    tl.static_assert(
+        not GROUPED_TOP4_REDUCTIONS
+        or (
+            BITMAP_GROUP_COUNTS
+            and GROUP_ROWS == 8
+            and BLOCK_M == 8
+            and N_EXPTS_PAD == 128
+            and BLOCK_N == 128
+            and N_EXPTS_ACT == 4
+            and N_EXPTS_ACT_PAD == 4
+            and SCORE_MODE == "softmax"
+            and not HAS_BIAS
+        )
+    )
     # Backward-compat sanity. APPLY_SOFTMAX = post-selection softmax over the
     # K selected logits (legacy behavior). It only makes sense when no
     # pre-transform is applied; for SCORE_MODE="sqrtsoftplus" the caller is
@@ -311,6 +348,7 @@ def _topk(
         Bias=Bias,
         SCORE_MODE=SCORE_MODE,
         HAS_BIAS=HAS_BIAS,
+        GROUPED_TOP4_REDUCTIONS=GROUPED_TOP4_REDUCTIONS,
     )
 
     # Real-entry mask: padded (sentinel) entries are flagged by
