@@ -40,6 +40,10 @@ _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
 
+_GPT_OSS_FC1_EPILOGUE_ROW8 = (
+    os.environ.get("AITER_GPT_OSS_FC1_EPILOGUE_ROW8", "0") == "1"
+)
+
 
 def _parse_moe_general(value):
     """AITER_GPT_OSS_MOE_GENERAL: "", "0", "fc1", "fc2", "fc1,fc2" or "1"/"all"."""
@@ -66,6 +70,9 @@ _MOE_GENERAL_FC1_SHAPES = {(3072, 2944): 2880, (5888, 2944): 5760}
 _MOE_GENERAL_FC2_SHAPES = {(2880, 1536): 1440, (2880, 2944): 2880}
 # Decode-sized routed row counts only (graph bs <= 168 at top-4).
 _MOE_GENERAL_MAX_M = 672
+
+# Bound declared-zero FC1 columns in the primary sparse decode descriptors.
+_FC1_WEIGHT_N_BOUND = os.environ.get("AITER_GPT_OSS_FC1_WEIGHT_N_BOUND", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -680,6 +687,45 @@ def moe_gemm_a8w4(
         and stride_y_n == 1
         and stride_y_m == N // 2
     )
+    # Use the caller's declared zero N extent; preserve the physical output.
+    weight_n_limit = (
+        zero_padded_N
+        if (
+            _FC1_WEIGHT_N_BOUND
+            and zero_pad_n
+            and get_arch() == "gfx1250"
+            and (M, N, K) == (672, 3072, 2944)
+            and type(zero_padded_N) is int
+            and zero_padded_N == 2880
+            and apply_swiglu_matmul
+            and routing_data.n_expts_tot == 128
+            and routing_data.n_expts_act == 4
+            and config["num_ctas"] == 1
+            and config["xcd_swizzle"] == 1
+            and config["persistent_iters"] == 1
+            and config["split_k"] == 1
+            and config["block_m"] == 16
+            and config["block_n"] == 128
+            and config["block_k"] == 128
+            and config["num_buffers"] == 3
+            and config["num_warps"] == 4
+            and row_tile_factor == 2
+            and _GPT_OSS_SPARSE_FC1_WMMA
+            and _GPT_OSS_SPARSE_FC1_EPILOGUE
+            and preshuffled
+            and swizzle_mx_scale == "GFX1250_SCALE"
+            and not out_mx_quant
+            and not x_has_mx
+            and x.dtype == torch.float8_e4m3fn
+            and out_dtype == torch.float8_e4m3fn
+            and gather_indx is None
+            and ep_scatter is None
+            and gate_valid is None
+            and x_static_scale is not None
+            and quant_static_scale is not None
+        )
+        else 0
+    )
     # The last compute CTA fills the omitted tile's zero FP8 output.
     # Keep N and the output allocation at their physical padded widths.
     # pid grid
@@ -887,6 +933,41 @@ def moe_gemm_a8w4(
             ),
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
+            WEIGHT_N_LIMIT=weight_n_limit,
+            FC1_EPILOGUE_ROW8=(
+                _GPT_OSS_FC1_EPILOGUE_ROW8
+                and get_arch() == "gfx1250"
+                and zero_pad_n
+                and M == 672
+                and N == 3072
+                and K == 2944
+                and apply_swiglu_matmul
+                and routing_data.n_expts_tot == 128
+                and routing_data.n_expts_act == 4
+                and config["num_ctas"] == 1
+                and config["xcd_swizzle"] == 1
+                and config["persistent_iters"] == 1
+                and config["split_k"] == 1
+                and config["block_m"] == 16
+                and row_tile_factor == 2
+                and config["block_n"] == 128
+                and config["block_k"] == 128
+                and config["num_buffers"] == 3
+                and config["num_warps"] == 4
+                and _GPT_OSS_SPARSE_FC1_WMMA
+                and _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and preshuffled
+                and swizzle_mx_scale == "GFX1250_SCALE"
+                and not out_mx_quant
+                and not x_has_mx
+                and x.dtype == torch.float8_e4m3fn
+                and out_dtype == torch.float8_e4m3fn
+                and gather_indx is None
+                and ep_scatter is None
+                and gate_valid is None
+                and x_static_scale is not None
+                and quant_static_scale is not None
+            ),
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
