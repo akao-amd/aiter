@@ -16,6 +16,13 @@ from op_tests.triton_tests.moe.moe_routing.test_routing_decode import (
 from ow_bench.routing_group_counts_reference import exact, expected_counts, poison
 
 
+@pytest.fixture(autouse=True, params=[False, True])
+def bitmap_method(request, monkeypatch):
+    mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.topk")
+    monkeypatch.setattr(mod, "_BITMAP_GROUP_COUNTS", request.param)
+    return request.param
+
+
 def stages(result):
     values, ids, bitmap = result
     return values, ids, bitmap.data, bitmap.scratchpad, bitmap.scratchpad_partials
@@ -27,8 +34,27 @@ def stages(result):
 @pytest.mark.parametrize(
     "pattern", ["random", "uniform", "tied", "skewed", "concentrated"]
 )
-def test_group_counts_exact(monkeypatch, group, dtype, stride, pattern):
+def test_group_counts_exact(monkeypatch, bitmap_method, group, dtype, stride, pattern):
     assert get_arch() == "gfx1250"
+    top_module = importlib.import_module("aiter.ops.triton.moe.moe_routing.topk")
+    kernel = top_module._topk
+    witnessed = []
+
+    class Witness:
+        def __getitem__(self, grid):
+            launch = kernel[grid]
+
+            def checked(*pos, **kw):
+                expected_method = bitmap_method and bool(kw.get("GROUP_ROWS", 0))
+                assert kw.get("BITMAP_GROUP_COUNTS", False) is expected_method
+                if not expected_method:
+                    assert "BITMAP_GROUP_COUNTS" not in kw
+                witnessed.append(expected_method)
+                return launch(*pos, **kw)
+
+            return checked
+
+    monkeypatch.setattr(top_module, "_topk", Witness())
     route = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
     monkeypatch.setattr(route, "is_tdm_avail", lambda: False)
     monkeypatch.setattr(route, "_GPT_OSS_FUSED_ROUTING", True)
@@ -90,6 +116,11 @@ def test_group_counts_exact(monkeypatch, group, dtype, stride, pattern):
         exact(counts, expected_counts(expected[1], group))
         assert backing[0].item() == backing[-1].item() == 0xCDCDCDCD
     graph.reset()
+    assert len(witnessed) > 0
+    if bitmap_method:
+        assert any(witnessed) and not all(witnessed)
+    else:
+        assert not any(witnessed)
 
 
 @pytest.mark.parametrize(

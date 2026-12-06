@@ -182,6 +182,33 @@ def _write_group_counts(
     tl.store(GroupCounts + pid * stride_gc + words, packed)
 
 
+@triton.jit
+def _write_group_counts_bitmap(
+    bitmap, live, GroupCounts, pid, stride_gc, GROUP_ROWS: tl.constexpr
+):
+    tl.static_assert(GROUP_ROWS == 8 or GROUP_ROWS == 32)
+    bits = tl.where(live, bitmap, 0).to(tl.uint32)
+    if GROUP_ROWS == 8:
+        # Each nibble holds at most eight rows, so the sum cannot carry.
+        words = tl.arange(0, 4)
+        for phase in tl.static_range(4):
+            spread = (bits >> (phase * 8)) & 0xFF
+            spread = (spread | (spread << 12)) & 0x000F000F
+            spread = (spread | (spread << 6)) & 0x03030303
+            spread = (spread | (spread << 3)) & 0x11111111
+            packed = tl.sum(spread, 0).to(tl.uint32)
+            tl.store(GroupCounts + pid * stride_gc + words * 4 + phase, packed)
+    else:
+        # Each byte holds at most 32 rows. Dead rows contribute zero.
+        phases = tl.arange(0, 8)
+        spread = (bits[:, :, None] >> (phases[None, None, :] * 4)) & 0xF
+        spread = (spread | (spread << 14)) & 0x00030003
+        spread = (spread | (spread << 7)) & 0x01010101
+        packed = tl.reshape(tl.sum(spread, 0).to(tl.uint32), (32,))
+        words = tl.arange(0, 32)
+        tl.store(GroupCounts + pid * stride_gc + words, packed)
+
+
 _topk_repr = make_kernel_repr(
     "_topk",
     [
@@ -198,6 +225,7 @@ _topk_repr = make_kernel_repr(
         "APPLY_RENORM",
         "WRITE_POP",
         "GROUP_ROWS",
+        "BITMAP_GROUP_COUNTS",
     ],
 )
 
@@ -237,6 +265,7 @@ def _topk(
     GroupCounts=None,
     stride_gc=0,
     GROUP_ROWS: tl.constexpr = 0,
+    BITMAP_GROUP_COUNTS: tl.constexpr = False,
 ):
     # Backward-compat sanity. APPLY_SOFTMAX = post-selection softmax over the
     # K selected logits (legacy behavior). It only makes sense when no
@@ -326,6 +355,7 @@ def _topk(
     Yi_ptrs = Yi + offs_m[:, None] * stride_ym + offs_y_n[None, :]
     tl.store(Yi_ptrs, y_indices, mask=mask)
 
+    tl.static_assert(not BITMAP_GROUP_COUNTS or GROUP_ROWS > 0)
     if GROUP_ROWS > 0:
         tl.static_assert(
             BLOCK_M == GROUP_ROWS
@@ -334,7 +364,10 @@ def _topk(
             and N_EXPTS_ACT_PAD == 4
         )
         tl.static_assert(not WRITE_POP)
-        _write_group_counts(y_indices, mask_m, GroupCounts, pid, stride_gc, GROUP_ROWS)
+        if not BITMAP_GROUP_COUNTS:
+            _write_group_counts(
+                y_indices, mask_m, GroupCounts, pid, stride_gc, GROUP_ROWS
+            )
 
     # fold the per-expert popularity histogram into topk via
     # atomics, eliminating a separate _sum_bitmatrix_rows launch downstream.
@@ -355,6 +388,11 @@ def _topk(
         r = tl.reduce_or(y2, axis=1)
         BitsPtrs = Bits + offs_m[:, None] * stride_rm + offs_r_n[None, :] * stride_rn
         tl.store(BitsPtrs, r, mask=mask_m)
+        if BITMAP_GROUP_COUNTS:
+            tl.static_assert(BLOCK_N == 128 and N_EXPTS_PAD == 128)
+            _write_group_counts_bitmap(
+                r, mask_m, GroupCounts, pid, stride_gc, GROUP_ROWS
+            )
 
 
 _hash_routing_repr = make_kernel_repr(

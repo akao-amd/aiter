@@ -19,6 +19,7 @@ def parse_args():
     parser.add_argument("--sglang-root", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--power-output", type=Path, required=True)
+    parser.add_argument("--bitmap-counts", action="store_true")
     parser.add_argument("--describe", action="store_true")
     return parser.parse_args()
 
@@ -31,6 +32,7 @@ def main():
                 dict(
                     brief="v1 + Amendment1",
                     modes=[0, 8, 32],
+                    bitmap_group_counts=args.bitmap_counts,
                     patterns=["random", "skewed", "concentrated"],
                     pool=4,
                     calls=32,
@@ -138,7 +140,11 @@ def main():
         ga, ta, preprocess_calls = (
             MoEAudit(gemm_kernel),
             RoutingGroupCountsAudit(
-                top_kernel, stock_sort_kernel, grouped_sort_kernel, mode
+                top_kernel,
+                stock_sort_kernel,
+                grouped_sort_kernel,
+                mode,
+                bitmap=args.bitmap_counts,
             ),
             [],
         )
@@ -164,9 +170,13 @@ def main():
                 preprocess_calls=len(preprocess_calls),
             )
 
-        with patch.object(front, "_ROUTING_GROUP_COUNTS", mode), patch.object(
+        with patch.object(
+            top, "_BITMAP_GROUP_COUNTS", args.bitmap_counts
+        ), patch.object(front, "_ROUTING_GROUP_COUNTS", mode), patch.object(
             moe, "_moe_gemm_a8w4_decode_gluon", ga
-        ), patch.object(top, "_topk", TopLaunch(ta)), patch.object(
+        ), patch.object(
+            top, "_topk", TopLaunch(ta)
+        ), patch.object(
             route, "_combined_routing_decode", SortLaunch(ta, False)
         ), patch.object(
             grouped_sort, "_combined_routing_decode_group_counts", SortLaunch(ta, True)
@@ -177,7 +187,12 @@ def main():
 
     def save(row):
         assert front._FUSED_GATHER_QUANT is True and front._KERNEL_GATHER is False
-        row.update(reference_fused_gather_quant=True, reference_kernel_gather=False)
+        row.update(
+            reference_fused_gather_quant=True,
+            reference_kernel_gather=False,
+            bitmap_group_counts=args.bitmap_counts
+            and bool(row.get("routing_group_counts", 0)),
+        )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open("a") as stream:
             stream.write(json.dumps(row) + "\n")
@@ -314,6 +329,7 @@ def main():
                     count_replay_poisoned=True,
                     calls=completed_calls,
                     routing_group_counts=mode,
+                    bitmap_group_counts=args.bitmap_counts and bool(mode),
                     reference_fused_gather_quant=True,
                     reference_kernel_gather=False,
                     **audit(),

@@ -9,12 +9,16 @@ from ow_bench.fc2_zero_weight_k_audit import LaunchAudit
 
 
 class RoutingGroupCountsAudit:
-    def __init__(self, top_kernel, stock_sort_kernel, grouped_sort_kernel, mode):
+    def __init__(
+        self, top_kernel, stock_sort_kernel, grouped_sort_kernel, mode, *, bitmap=False
+    ):
         assert type(mode) is int and mode in (0, 8, 32)
         self.top_kernel = top_kernel
         self.stock_sort_kernel = stock_sort_kernel
         self.grouped_sort_kernel = grouped_sort_kernel
+        assert type(bitmap) is bool
         self.mode = mode
+        self.bitmap = bitmap and bool(mode)
         self.topk_calls = 0
         self.sort_calls = 0
         self.logits_dtypes = set()
@@ -32,6 +36,9 @@ class RoutingGroupCountsAudit:
             assert pos[0].dtype in (torch.float32, torch.bfloat16)
             assert pos[0].stride() in ((128, 1), (256, 1))
             assert kw.get("GROUP_ROWS", 0) == mode
+            assert kw.get("BITMAP_GROUP_COUNTS", False) is self.bitmap
+            if not self.bitmap:
+                assert "BITMAP_GROUP_COUNTS" not in kw
             assert kw["num_warps"] == 8
             assert kw["BLOCK_M"] == (mode or 1) and kw["BLOCK_N"] == 128
             assert kw["N_EXPTS_PAD"] == 128
@@ -86,6 +93,7 @@ class RoutingGroupCountsAudit:
         mode = self.mode
         return dict(
             group_rows=mode,
+            bitmap_group_counts=self.bitmap,
             topk_calls=self.topk_calls,
             sort_calls=self.sort_calls,
             warps=8,

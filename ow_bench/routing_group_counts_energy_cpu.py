@@ -124,7 +124,7 @@ def check(source, *, expect_legacy_failure=False):
                         )
 
                     namespace = dict(
-                        args=NS(output=output),
+                        args=NS(output=output, bitmap_counts=True),
                         front=NS(_FUSED_GATHER_QUANT=True, _KERNEL_GATHER=False),
                         json=json,
                         torch=torch,
