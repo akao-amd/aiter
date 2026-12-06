@@ -258,8 +258,80 @@ def native_writer(record, role):
     return saved
 
 
+def tiled_global_V_store(text, ttgir, start, end):
+    """Recognise the paired writer's global V store by pointer and location."""
+    signature = next(line for line in ttgir.splitlines() if "tt.func public @" in line)
+    formals = re.findall(r"(%[\w.]+)\s*:", signature)
+    assert formals.count("%value_cache_ptr") == 1
+    header = next(
+        line for line in text.splitlines() if "define amdgpu_kernel void @" in line
+    )
+    arguments = re.findall(r"%[\w.]+", header.split("(", 1)[1])
+    root = arguments[formals.index("%value_cache_ptr")]
+    definitions = dict(re.findall(r"^\s*(%[\w.]+) = (.*)$", text, re.M))
+
+    def global_root(pointer):
+        visited = set()
+        while pointer != root:
+            assert pointer not in visited
+            visited.add(pointer)
+            match = re.match(
+                r"getelementptr(?: inbounds)? \w+, ptr addrspace\(1\) (%[\w.]+),",
+                definitions.get(pointer, ""),
+            )
+            if match is None:
+                return False
+            pointer = match[1]
+        return True
+
+    stores = [
+        m
+        for m in re.finditer(
+            r"^\s*store <2 x i32> %[\w.]+, ptr addrspace\(1\) (%[\w.]+), align 8, !dbg !(\d+)$",
+            text,
+            re.M,
+        )
+        if global_root(m[1])
+    ]
+    assert len(stores) == 1
+    store = stores[0]
+    assert start < store.start() < store.end() < end
+    source_line = re.search(rf"^!{store[2]} = !DILocation\(line: (\d+),", text, re.M)
+    assert source_line
+    ir_definitions = dict(re.findall(r"^\s*(%[\w.]+) = (.*)$", ttgir, re.M))
+
+    def ir_V_root(pointer):
+        visited = set()
+        while pointer != "%value_cache_ptr":
+            assert pointer not in visited
+            visited.add(pointer)
+            match = re.match(
+                r"(?:tt\.(?:splat|addptr|expand_dims|broadcast)|ttg\.convert_layout) (%[\w.]+)",
+                ir_definitions.get(pointer, ""),
+            )
+            if match is None:
+                return False
+            pointer = match[1]
+        return True
+
+    ir_stores = [
+        m
+        for m in re.finditer(
+            r"^\s*tt\.store (%[\w.]+),[^\n]*loc\((#loc[\w]*)\)$",
+            ttgir,
+            re.M,
+        )
+        if ir_V_root(m[1])
+    ]
+    assert len(ir_stores) == 1
+    location = re.search(
+        rf'^{ir_stores[0][2]} = loc\("[^"\n]+":(\d+):\d+\)', ttgir, re.M
+    )
+    assert location and location[1] == source_line[1]
+
+
 def writer_ordering(text, ttgir, assembly, warps):
-    """Both REQ40r1 native lowerings: tiled fences and untiled atomicrmw."""
+    """Tiled buffer/global V stores retain fences; untiled keeps atomicrmw."""
     assert warps in (1, 4)
     count = 1 if warps == 4 else 2
     ops = re.findall(r"^\s+(\w*atomic\w*)\b", assembly, re.M)
@@ -274,7 +346,8 @@ def writer_ordering(text, ttgir, assembly, warps):
         assert text.count(acquire) == text.count(release) == 1
         start, end = text.index(acquire), text.index(release)
         assert start < end
-        assert "raw.ptr.buffer.store." in text[start:end]
+        if "raw.ptr.buffer.store." not in text[start:end]:
+            tiled_global_V_store(text, ttgir, start, end)
         assert "raw.ptr.buffer.atomic.and.i64" in text[:start]
         assert "raw.ptr.buffer.atomic.or.i64" in text[end:]
         assert not re.findall(r"atomicrmw ", text)
