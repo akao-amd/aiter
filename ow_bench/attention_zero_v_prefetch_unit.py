@@ -69,22 +69,32 @@ def certificate_guards(f):
 
 def native_record(compiled, role):
     asm = compiled.asm["amdgcn"]
-    digest = hashlib.sha256(asm.encode()).hexdigest()
     root = Path(os.environ["CODEXA_REQ36_OUT"]) / "native"
     root.mkdir(parents=True, exist_ok=True)
-    hashes = {}
     assert all(suffix in compiled.asm for suffix in ("ttgir", "llir", "amdgcn"))
-    for suffix in (
-        key for key in ("ttir", "ttgir", "llir", "amdgcn") if key in compiled.asm
-    ):
-        value = compiled.asm[suffix]
-        path = root / f"{role}_{digest}.{suffix}"
+    payloads = {
+        key: compiled.asm[key]
+        for key in ("ttir", "ttgir", "llir", "amdgcn")
+        if key in compiled.asm
+    }
+    payload_hashes = {
+        suffix: hashlib.sha256(value.encode()).hexdigest()
+        for suffix, value in payloads.items()
+    }
+    # Different IR can compile to identical ISA. Address the complete bundle,
+    # while retaining each payload's hash and rejecting corrupted saved files.
+    bundle_digest = hashlib.sha256(
+        json.dumps(payload_hashes, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    hashes = {}
+    for suffix, value in payloads.items():
+        path = root / f"{role}_{bundle_digest}.{suffix}"
         if path.exists():
-            assert path.read_text() == value
+            assert path.read_text() == value, path.name
         else:
             with path.open("x") as stream:
                 stream.write(value)
-        hashes[path.name] = hashlib.sha256(value.encode()).hexdigest()
+        hashes[path.name] = payload_hashes[suffix]
     result = dict(
         role=role,
         name=compiled.name,
@@ -93,6 +103,8 @@ def native_record(compiled, role):
         shared=compiled.metadata.shared,
         vgpr=int(re.search(r"\.vgpr_count:\s+(\d+)", asm)[1]),
         private=int(re.search(r"\.amdhsa_private_segment_fixed_size\s+(\d+)", asm)[1]),
+        bundle_sha256=bundle_digest,
+        assembly_sha256=payload_hashes["amdgcn"],
         artifacts=hashes,
     )
     assert result["private"] == 0
