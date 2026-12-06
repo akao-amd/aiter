@@ -39,6 +39,9 @@ _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") 
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
+_GPT_OSS_FC2_COMBINED_WEIGHT_SCALES = (
+    os.environ.get("AITER_GPT_OSS_FC2_COMBINED_WEIGHT_SCALES", "0") == "1"
+)
 
 
 def _parse_moe_general(value):
@@ -78,6 +81,58 @@ def can_overflow_int32(tensor: torch.Tensor):
 
 def should_upcast_indices(*args):
     return any(tensor is not None and can_overflow_int32(tensor) for tensor in args)
+
+
+def pack_moe_fc2_weight_scales(w, w_scales):
+    """Pack preshuffled N2880/K1536 FC2 weights and scales before graph capture.
+
+    Inputs are the public wrapper's uint8 weight and GFX1250 scale views.
+    The caller declares zero weights at K >= 1440. All scale bytes remain.
+    Return a contiguous (experts, 12, 184320) uint8 tensor on the input device.
+    Repack after changing weights or scales; keep this tensor alive during use.
+    """
+    if (
+        w.ndim != 3
+        or w_scales.ndim != 3
+        or w.dtype != torch.uint8
+        or w_scales.dtype != torch.uint8
+        or tuple(w.shape[1:]) != (12288, 180)
+        or tuple(w_scales.shape[1:]) != (1536, 90)
+        or w.shape[0] != w_scales.shape[0]
+        or w.shape[0] <= 0
+        or w.device != w_scales.device
+        or w.stride(1) != 1
+        or w_scales.stride(1) != 1
+    ):
+        raise ValueError("Expected preshuffled FC2 N2880/K1536 weight and scale views")
+    experts = w.shape[0]
+    raw_w = w.transpose(1, 2)
+    scales = (
+        w_scales.transpose(1, 2)
+        .reshape(experts, 90, 12, 32, 4)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(experts, 2880, 48)
+    )
+    packed = torch.empty((experts, 12, 184320), dtype=torch.uint8, device=w.device)
+    for tile in range(12):
+        n0 = tile * 240
+        for k in range(5):
+            offset = k * 32640
+            packed[:, tile, offset : offset + 30720].copy_(
+                raw_w[
+                    :, tile * 15 : (tile + 1) * 15, k * 2048 : (k + 1) * 2048
+                ].reshape(experts, 30720)
+            )
+            packed[:, tile, offset + 30720 : offset + 32640].copy_(
+                scales[:, n0 : n0 + 240, k * 8 : (k + 1) * 8].reshape(experts, 1920)
+            )
+        packed[:, tile, 163200:182400].copy_(
+            raw_w[:, tile * 15 : (tile + 1) * 15, 10240:11520].reshape(experts, 19200)
+        )
+        packed[:, tile, 182400:184320].copy_(
+            scales[:, n0 : n0 + 240, 40:48].reshape(experts, 1920)
+        )
+    return packed
 
 
 def allocate_output(
@@ -433,6 +488,8 @@ def moe_gemm_a8w4(
     # Caller declaration: weights at K >= zero_padded_K are zero.
     # Retains matrix K and scale storage; inputs and scales must be finite.
     zero_padded_K: int | None = None,
+    # Packed weight/scale payload made by pack_moe_fc2_weight_scales.
+    combined_weight_scales: torch.Tensor | None = None,
 ):
     """
     Y[:, :] = 0.
@@ -445,6 +502,9 @@ def moe_gemm_a8w4(
     ``zero_padded_K`` declares zero trailing weight columns. The narrow
     gfx1250 FC2 shortcut retains matrix K and scale storage. Inputs and
     scales must be finite. Other shapes use the full weight descriptor.
+    ``combined_weight_scales`` holds a matching packed FC2 payload. With
+    AITER_GPT_OSS_FC2_COMBINED_WEIGHT_SCALES=1, the narrow c168 bias path
+    combines full K-tile weight and scale transfers. Other calls retain stock.
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
@@ -739,6 +799,28 @@ def moe_gemm_a8w4(
         and quant_static_scale is None
     ):
         weight_k_limit = zero_padded_K
+    combine_weight_scales = False
+    if (
+        _GPT_OSS_FC2_COMBINED_WEIGHT_SCALES
+        and combined_weight_scales is not None
+        and weight_k_limit == 1440
+        and M == 672
+        and N == 2880
+        and K == 1536
+        and config["block_k"] == 256
+        and bias is not None
+        and bias.dtype == torch.float32
+    ):
+        if (
+            not isinstance(combined_weight_scales, torch.Tensor)
+            or combined_weight_scales.dtype != torch.uint8
+            or tuple(combined_weight_scales.shape) != (128, 12, 184320)
+            or not combined_weight_scales.is_contiguous()
+            or combined_weight_scales.device != w.device
+            or combined_weight_scales.data_ptr() % 16 != 0
+        ):
+            raise ValueError("Expected contiguous aligned uint8 FC2 packed payload")
+        combine_weight_scales = True
     grid_m = routing_data.n_blocks(M, config["block_m"])
     grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:
@@ -887,6 +969,8 @@ def moe_gemm_a8w4(
             ),
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
+            PackedW=combined_weight_scales if combine_weight_scales else None,
+            COMBINED_WEIGHT_SCALES=combine_weight_scales,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
