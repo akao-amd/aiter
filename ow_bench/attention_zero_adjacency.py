@@ -165,6 +165,7 @@ def validate(result, replay=True):
             partials_bit_exact=True,
             finite_partials=finite,
             counters=counts,
+            raw_counters=observed.tolist(),
             raw_counters_sha256=hashlib.sha256(observed.tobytes()).hexdigest(),
             known_sequence_checked=known and result["expected_stats"] is not None,
         )
@@ -226,6 +227,9 @@ def validate(result, replay=True):
     record = dict(
         brief="v1 + Amendment1",
         key=result["key"],
+        lengths=result["lengths"].tolist(),
+        split=result["split"],
+        pool_pages=result["pool_pages"],
         launches=launched,
         records=records,
         diagnostic_only=True,
@@ -256,9 +260,7 @@ def main():
     for slots, context in ((168, 32768), (48, 131072)):
         row = validate(fixture(slots=slots, context=context))
         assert all(all(state["finite_partials"]) for state in row["records"])
-        rows.append(
-            dict(slots=slots, context=context, split=2 if slots == 168 else 8, **row)
-        )
+        rows.append(dict(row, slots=slots, context=context))
     result = dict(
         brief="v1 + Amendment1",
         completed=True,
