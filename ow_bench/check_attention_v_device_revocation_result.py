@@ -183,12 +183,28 @@ def dynamic_flag(root, native):
         assert len(paths) == 1, "Owner test requires the actual flag IR"
         text = (root / "native" / paths[0]).read_text()
         assert "%v_ownership_enable_ptr: !tt.ptr<i32>" in text
-        load = "tt.load %v_ownership_enable_ptr cacheModifier = cg {isVolatile = true}"
-        assert text.count(load) == 1
-        assert text.index(load) < text.index("scf.for")
+        loads = list(
+            re.finditer(r"^.*\btt.load %v_ownership_enable_ptr\b[^\n]*$", text, re.M)
+        )
+        assert len(loads) == 1, "Exactly one load from the actual owner pointer"
+        line = loads[0].group()
+        # Triton 3.9 prints cache policy as an attribute rather than a keyword.
+        policies = re.findall(
+            r"cacheModifier = cg\b|cachePolicy = #tt.cache_policy<"
+            r"cache_modifier = cg, eviction_policy = evict_normal>",
+            line,
+        )
+        assert len(policies) == 1, "Owner load must retain .cg cache policy"
+        assert len(re.findall(r"\bisVolatile = true\b", line)) == 1
+        assert loads[0].start() + line.index("tt.load") < text.index("scf.for")
     llir = next(name for name in native["artifacts"] if name.endswith(".llir"))
-    assert re.search(
-        r"load volatile (?:<1 x )?i32", (root / "native" / llir).read_text()
+    assert (
+        len(
+            re.findall(
+                r"load volatile (?:<1 x )?i32", (root / "native" / llir).read_text()
+            )
+        )
+        == 1
     )
 
 
