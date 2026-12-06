@@ -1658,7 +1658,7 @@ def reduce_segments(
         acc = acc * out_scale
 
     if output_ptr.type.element_ty.is_fp8():
-        acc = tl.clamp(acc, FP8_MIN, FP8_MAX)
+        acc = tl.clamp(acc, FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
 
     result = acc.to(output_ptr.type.element_ty)
     if gate_ptr is not None:

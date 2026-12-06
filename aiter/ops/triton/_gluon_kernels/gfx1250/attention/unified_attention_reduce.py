@@ -12,6 +12,7 @@ small NUM_SEGMENTS (else the wrapper falls back to Triton).
 
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
+import triton.language as tl
 
 # Older Triton wheels lack this optional LLVM scheduling hint.
 _HAS_SCHED_BARRIER = gl.constexpr(
@@ -114,7 +115,7 @@ def reduce_segments_gluon(
     if out_scale_ptr is not None:
         acc = acc * (1.0 / gl.load(out_scale_ptr))
     if IS_FP8_OUT:
-        acc = gl.clamp(acc, FP8_MIN, FP8_MAX)
+        acc = gl.clamp(acc, FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
 
     offs_h = gl.arange(0, H, layout=gl.SliceLayout(1, L_HD))
     offs_d = gl.arange(0, D_PAD, layout=gl.SliceLayout(0, L_HD))
@@ -302,7 +303,7 @@ def reduce_segments_split_rebalance_gluon(
     if out_scale_ptr is not None:
         acc = acc * (1.0 / gl.load(out_scale_ptr))
     if IS_FP8_OUT:
-        acc = gl.clamp(acc, FP8_MIN, FP8_MAX)
+        acc = gl.clamp(acc, FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
 
     out_ty: gl.constexpr = output_ptr.dtype.element_ty
     result = acc.to(out_ty)
