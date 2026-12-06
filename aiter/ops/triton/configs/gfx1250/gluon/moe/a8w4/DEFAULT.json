@@ -934,6 +934,11 @@
             "block_n": 128,
             "block_k": 128,
             "num_buffers": 3
+        },
+        "wide_up_row_tiles": {
+            "block_n": 256,
+            "block_k": 128,
+            "num_buffers": 2
         }
     },
     "bm16_n3072_k2944_medium2": {

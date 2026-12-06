@@ -39,6 +39,7 @@ _GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") 
 _GPT_OSS_SPARSE_FC1_EPILOGUE = (
     os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
 )
+_GPT_OSS_FC1_WIDE_N = os.environ.get("AITER_GPT_OSS_FC1_WIDE_N", "0") == "1"
 
 
 def _parse_moe_general(value):
@@ -369,6 +370,8 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
     }
     if "up_row_tiles" in cfg:
         ret["up_row_tiles"] = cfg["up_row_tiles"]
+    if "wide_up_row_tiles" in cfg:
+        ret["wide_up_row_tiles"] = cfg["wide_up_row_tiles"]
     if "weight_k_tiles" in cfg:
         ret["weight_k_tiles"] = cfg["weight_k_tiles"]
     return ret
@@ -562,6 +565,47 @@ def moe_gemm_a8w4(
                 up_tiles["num_buffers"], triton.cdiv(K, up_tiles["block_k"])
             ),
         )
+    # Wider primary FC1 tiles retain paired rows and compute the full N tail.
+    if (
+        _GPT_OSS_FC1_WIDE_N
+        and use_gluon
+        and get_arch() == "gfx1250"
+        and (M, N, K) == (672, 3072, 2944)
+        and type(zero_padded_N) is int
+        and zero_padded_N == 2880
+        and row_tile_factor == 2
+        and apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["block_m"] == 16
+        and config["block_n"] == 128
+        and config["block_k"] == 128
+        and config["num_buffers"] == 3
+        and config["num_warps"] == 4
+        and config["num_ctas"] == 1
+        and config["xcd_swizzle"] == 1
+        and config["persistent_iters"] == 1
+        and config["split_k"] == 1
+        and _GPT_OSS_SPARSE_FC1_WMMA
+        and _GPT_OSS_SPARSE_FC1_EPILOGUE
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and not x_has_mx
+        and x.dtype == torch.float8_e4m3fn
+        and out_dtype == torch.float8_e4m3fn
+        and gather_indx is None
+        and scatter_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+        and gammas is None
+        and x_static_scale is not None
+        and quant_static_scale is not None
+        and (bias is None or bias.dtype == torch.float32)
+        and "wide_up_row_tiles" in config
+    ):
+        config = dict(config)
+        config.update(config["wide_up_row_tiles"])
     # allocate output memory. With out_mx_quant=True, the kernel writes fp8 e4m3
     # into y; otherwise the requested out_dtype (bf16).
     if out_mx_quant:

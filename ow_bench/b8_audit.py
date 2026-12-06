@@ -5,7 +5,15 @@
 FLAGS = ("SPARSE_ROW_WMMA", "SPARSE_ROW_EPILOGUE", "PACKED_EPILOGUE_STORE")
 
 
-def audit_flags(bound, sparse_wmma=True, sparse_epilogue=True):
+def audit_flags(
+    bound,
+    sparse_wmma=True,
+    sparse_epilogue=True,
+    *,
+    fc1_buffers=3,
+    fc1_block_n=128,
+    fc1_zero_pad=None,
+):
     paired = bool(bound["APPLY_SWIGLU"] and bound["ROW_TILE_FACTOR"] == 2)
     expected = (
         paired and sparse_wmma,
@@ -26,7 +34,9 @@ def audit_flags(bound, sparse_wmma=True, sparse_epilogue=True):
                 "NUM_BUFFERS",
                 "num_warps",
             )
-        ) == (3072, 2944, 32, 128, 128, 3, 4)
+        ) == (3072, 2944, 32, fc1_block_n, 128, fc1_buffers, 4)
+        if fc1_zero_pad is not None:
+            assert bound["ZERO_PAD_N"] == fc1_zero_pad
     if bound["ZERO_PAD_N"]:
         assert paired and bound["grid_n"] == 23
     else:
