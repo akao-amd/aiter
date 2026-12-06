@@ -52,6 +52,34 @@ SG_FILES = (
 )
 
 
+def sglang_build_changes(root, pin):
+    """Allow only the controller's exact ROCm packaging substitutions."""
+    templates = {
+        "python/pyproject.toml": "python/pyproject_other.toml",
+        "python/sglang/kernels/aot/pyproject.toml": (
+            "python/sglang/kernels/aot/pyproject_rocm.toml"
+        ),
+    }
+    changes = subprocess.check_output(
+        ["git", "diff", "--name-only", "-z", "HEAD", "--", "python"], cwd=root
+    )
+    changed = [name.decode() for name in changes.split(b"\0") if name]
+    assert set(changed) <= templates.keys(), changed
+    substitutions = {}
+    for name in sorted(changed):
+        template = templates[name]
+        expected = subprocess.check_output(
+            ["git", "show", pin + ":" + template], cwd=root
+        )
+        path = root / name
+        assert path.is_file() and not path.is_symlink()
+        assert path.read_bytes() == expected, (name, "not the committed build template")
+        substitutions[name] = dict(
+            template=template, sha256=hashlib.sha256(expected).hexdigest()
+        )
+    return substitutions
+
+
 def source_identity(root, sgroot, pin, sgpin, runner, hips):
     assert (
         subprocess.check_output(
@@ -65,13 +93,10 @@ def source_identity(root, sgroot, pin, sgpin, runner, hips):
         ).strip()
         == sgpin
     )
-    for directory, names in (
-        (root, ("aiter", "ow_bench")),
-        (sgroot, ("python/sglang",)),
-    ):
-        assert not subprocess.check_output(
-            ["git", "diff", "--name-only", "HEAD", "--", *names], cwd=directory
-        )
+    assert not subprocess.check_output(
+        ["git", "diff", "--name-only", "HEAD", "--", "aiter", "ow_bench"], cwd=root
+    )
+    build_changes = sglang_build_changes(sgroot, sgpin)
     assert not subprocess.check_output(
         ["git", "diff", "--name-only", bench.BASE, pin, "--", "aiter"], cwd=root
     )
@@ -107,6 +132,7 @@ def source_identity(root, sgroot, pin, sgpin, runner, hips):
         sglang_pin=sgpin,
         source_hashes=hashes,
         sglang_source_hashes=sg_hashes,
+        sglang_build_generated_changes=build_changes,
         runner_sha256=hashlib.sha256(runner.read_bytes()).hexdigest(),
         controller_pair=hips,
         diagnostic_only=True,
