@@ -67,6 +67,7 @@ _MOE_GENERAL_FC1_SHAPES = {(3072, 2944): 2880, (5888, 2944): 5760}
 _MOE_GENERAL_FC2_SHAPES = {(2880, 1536): 1440, (2880, 2944): 2880}
 # Decode-sized routed row counts only (graph bs <= 168 at top-4).
 _MOE_GENERAL_MAX_M = 672
+_FC1_WEIGHT_N_BOUND = os.environ.get("AITER_GPT_OSS_FC1_WEIGHT_N_BOUND", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -565,6 +566,7 @@ def moe_gemm_a8w4(
                 up_tiles["num_buffers"], triton.cdiv(K, up_tiles["block_k"])
             ),
         )
+    wide_up_n_selected = False
     # Wider primary FC1 tiles retain paired rows and compute the full N tail.
     if (
         _GPT_OSS_FC1_WIDE_N
@@ -606,6 +608,7 @@ def moe_gemm_a8w4(
     ):
         config = dict(config)
         config.update(config["wide_up_row_tiles"])
+        wide_up_n_selected = True
     # allocate output memory. With out_mx_quant=True, the kernel writes fp8 e4m3
     # into y; otherwise the requested out_dtype (bf16).
     if out_mx_quant:
@@ -724,6 +727,51 @@ def moe_gemm_a8w4(
         and stride_y_n == 1
         and stride_y_m == N // 2
     )
+    weight_n_limit = (
+        zero_padded_N
+        if (
+            _FC1_WEIGHT_N_BOUND
+            and (zero_pad_n or wide_up_n_selected)
+            and get_arch() == "gfx1250"
+            and (M, N, K) == (672, 3072, 2944)
+            and type(zero_padded_N) is int
+            and zero_padded_N == 2880
+            and apply_swiglu_matmul
+            and routing_data.n_expts_tot == 128
+            and routing_data.n_expts_act == 4
+            and config["num_ctas"] == 1
+            and config["xcd_swizzle"] == 1
+            and config["persistent_iters"] == 1
+            and config["split_k"] == 1
+            and config["block_m"] == 16
+            and (
+                (config["block_n"] == 128 and config["num_buffers"] == 3)
+                or (
+                    wide_up_n_selected
+                    and config["block_n"] == 256
+                    and config["num_buffers"] == 2
+                )
+            )
+            and config["block_k"] == 128
+            and config["num_warps"] == 4
+            and row_tile_factor == 2
+            and _GPT_OSS_SPARSE_FC1_WMMA
+            and _GPT_OSS_SPARSE_FC1_EPILOGUE
+            and preshuffled
+            and swizzle_mx_scale == "GFX1250_SCALE"
+            and not out_mx_quant
+            and not x_has_mx
+            and x.dtype == torch.float8_e4m3fn
+            and out_dtype == torch.float8_e4m3fn
+            and gather_indx is None
+            and ep_scatter is None
+            and gate_valid is None
+            and x_static_scale is not None
+            and quant_static_scale is not None
+        )
+        else 0
+    )
+
     # The last compute CTA fills the omitted tile's zero FP8 output.
     # Keep N and the output allocation at their physical padded widths.
     # pid grid
@@ -931,6 +979,7 @@ def moe_gemm_a8w4(
             ),
             ZERO_PAD_N=zero_pad_n,
             WEIGHT_K_LIMIT=weight_k_limit,
+            WEIGHT_N_LIMIT=weight_n_limit,
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(
