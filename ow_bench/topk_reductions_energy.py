@@ -193,8 +193,7 @@ def main():
             with torch.cuda.graph(graph):
                 outputs = [call(pattern, i % pool) for i in range(calls)]
             for result in outputs:
-                for tensor in result:
-                    tensor.view(torch.uint8).fill_(0xA5)
+                gate.poison(result)
             graph.replay()
             torch.cuda.synchronize()
             for i, result in enumerate(outputs):
