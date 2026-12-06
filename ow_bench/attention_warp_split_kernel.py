@@ -65,30 +65,8 @@ def _kernel_attention_warp_split2(
     seq_len = tl.load(seq_lens_ptr + seq_idx)
     tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
     segm_tile_start = segm_idx * tiles_per_segment
-    if seq_len == 0:
-        empty_m = tl.arange(0, 16)
-        empty_d = tl.arange(0, HD)
-        empty_offset = (
-            seq_idx.to(tl.int64) * output_stride_0
-            + (pair_idx * 16 + empty_m[:, None]) * output_stride_1
-            + empty_d[None, :]
-        )
-        empty_max = tl.full([16, 2], float("-inf"), tl.float32)
-        empty_overall_max = tl.max(empty_max, axis=1)
-        empty_rescale = tl.math.exp2(empty_max - empty_overall_max[:, None])
-        empty_expsum = tl.sum(tl.zeros([16, 2], tl.float32) * empty_rescale, axis=1)
-        empty_numerator = tl.sum(
-            tl.zeros([16, 2, HD], tl.float32) * empty_rescale[:, :, None], axis=1
-        )
-        empty_result = tl.where(
-            empty_expsum[:, None] == 0.0, 0.0, empty_numerator / empty_expsum[:, None]
-        )
-        if out_scale_ptr is not None:
-            empty_result = empty_result * (1.0 / tl.load(out_scale_ptr))
-        if output_ptr.dtype.element_ty == tl.float8e4nv:
-            empty_result = tl.clamp(empty_result, -448.0, 448.0)
-        tl.store(output_ptr + empty_offset, empty_result)
-        return
+    # Empty rows use the same runtime scrub/merge sequence as stock's reduce.
+    # A separate constant empty branch can fold its division to +qNaN.
     num_tiles = cdiv_fn(seq_len, TILE)
     full_pairs = tl.minimum(tiles_per_segment, num_tiles - tiles_per_segment)
     offs_m = tl.arange(0, 16)
