@@ -241,6 +241,21 @@ def energy_adversaries():
         altered = deepcopy(result)
         mutate(altered)
         expect_rejected(label, lambda: reader.energy(altered, raw), rejected)
+    for factor in (0.75, 1.25):
+        altered = deepcopy(result)
+        block = altered["blocks"][0]
+        timing = block["workers"][0]["timing"]
+        timing["samples_us"][0] *= factor
+        timing["event_ms"] = sum(timing["samples_us"]) * 8 * timing["inner"] / 1000
+        # Keep the geometry honest so a low outlier is rejected by the
+        # explicit two-sided sample gate rather than a forged summary.
+        if factor < 1:
+            block["pair"] = bench.read.pair.pair_geometry(block["workers"])
+        expect_rejected(
+            "sample outlier " + str(factor),
+            lambda: reader.energy(altered, raw),
+            rejected,
+        )
     for label, mutate in (
         ("wrong physical socket", lambda r: r[0]["out"]["gpu_data"][0].update(gpu=1)),
         (

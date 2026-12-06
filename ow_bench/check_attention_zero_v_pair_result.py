@@ -244,7 +244,7 @@ def energy(result, raw):
     assert result["power_streams"] == 1 and result["power_physical_hip"] == ids[0]
     assert result["active_partitions"] == 2 and result["runner_twin_busy"] == 0
     power = power_samples(raw, ids[0])
-    assert len(result["idle"]) == 8 and len(result["blocks"]) == 72
+    assert len(result["idle"]) == 8 and len(result["blocks"]) == bench.PHASE_COUNT
     idle = {}
     for row in result["idle"]:
         assert row["group"] in bench.GROUPS and type(row["after"]) is bool
@@ -270,7 +270,10 @@ def energy(result, raw):
             assert w["timing"]["median_us"] == statistics.median(
                 w["timing"]["samples_us"]
             )
-            assert max(w["timing"]["samples_us"]) <= 1.2 * w["timing"]["median_us"]
+            assert all(
+                0.8 <= value / w["timing"]["median_us"] <= 1.2
+                for value in w["timing"]["samples_us"]
+            )
             assert w["audit"] == dict(
                 selected=identity["selected"],
                 graph_calls=8,
@@ -324,7 +327,7 @@ def energy(result, raw):
             )
         )
     triples = []
-    for offset in range(0, 72, 3):
+    for offset in range(0, bench.PHASE_COUNT, 3):
         a, b, c = phases[offset : offset + 3]
         x, y, z = [p["gross_j_per_logical_partition_call"] for p in (a, b, c)]
         baseline = (x + z) / 2
@@ -446,7 +449,7 @@ def read(root, pin, sgpin, runner):
     assert cpu["protocol"] == bench.cpu_check()
     assert cpu["counter_restoration"]["whole_producer_AST_exact"] is True
     assert (
-        len(cpu["energy_reader"]["rejected"]) == 20
+        len(cpu["energy_reader"]["rejected"]) == 22
         and len(cpu["native_reader"]["rejected"]) == 11
     )
     assert cpu["counter_cases"]["segment_cases"] == 32
@@ -486,7 +489,10 @@ def read(root, pin, sgpin, runner):
         assert worker == json.loads(
             (root / "paired_workers" / f"worker{rank}.json").read_text()
         )
-        assert len(worker["correctness"]) == 4 and len(worker["blocks"]) == 72
+        assert (
+            len(worker["correctness"]) == 4
+            and len(worker["blocks"]) == bench.PHASE_COUNT
+        )
         own = root / "paired_workers" / f"rank{rank}"
         for group, record in zip(bench.GROUPS, worker["correctness"], strict=True):
             assert record["group"] == group and record["captured_calls"] == 8

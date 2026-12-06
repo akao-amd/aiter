@@ -33,6 +33,7 @@ GROUPS = (
     "no-zero/fp8-shift4",
 )
 NBYTES = 2818572288
+PHASE_COUNT = 54
 PRODUCTION = read.PRODUCTION
 
 
@@ -55,7 +56,7 @@ def phase_schedule():
             nbytes=NBYTES,
         )
         for group in GROUPS
-        for round_id in range(2)
+        for round_id in (range(2) if group.startswith("adjacency/") else range(1))
         for name in (
             ("read-control", "stock-control", "omission")
             if round_id == 0
@@ -68,7 +69,7 @@ def phase_schedule():
 def cpu_check():
     fixture.unit.fixtures.validate_cpu()
     assert NBYTES == read.NBYTES
-    assert len(phase_schedule()) == 72
+    assert len(phase_schedule()) == PHASE_COUNT
     signatures = []
     for group in GROUPS:
         workload, fmt = group.split("/")
@@ -88,7 +89,7 @@ def cpu_check():
             )
     return dict(
         status="pass",
-        phases=72,
+        phases=PHASE_COUNT,
         groups=list(GROUPS),
         banks=4,
         graph_calls=8,
@@ -291,7 +292,7 @@ def worker(rank, physical, conn, directory):
                 f["owner"].export()
             del groups, fs, f, selected, row, rows
             torch.cuda.empty_cache()
-        assert len(result["blocks"]) == 72 and len(result["correctness"]) == 4
+        assert len(result["blocks"]) == PHASE_COUNT and len(result["correctness"]) == 4
         result["completed"] = True
         save()
         conn.send(dict(kind="complete", rank=rank))
