@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # opt_weekend BRIEF v1 + Amendment1
-"""Exclusive NB3/2/1 full-frontend gross-energy screen with six NB3 controls."""
+"""Exclusive NB3/2/1 full-frontend gross-energy screen with eight NB3 controls."""
 
 import argparse
 import hashlib
@@ -15,6 +15,7 @@ from unittest.mock import patch
 import torch
 
 from ow_bench import sparse_fc1_buffers_common as gate
+from ow_bench import routing_histogram_replay as measured
 from ow_bench.power_sample import PowerSampler
 
 
@@ -31,14 +32,21 @@ def main():
     assert get_arch() == "gfx1250"
     route = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
     kernel = moe._moe_gemm_a8w4_decode_gluon
-    patterns = ("random", "skewed", "concentrated")
+    patterns = ("random", "skewed", "concentrated", "served")
+    observations, dataset_sha = measured.dataset()
+    counts_sha = hashlib.sha256(
+        json.dumps([r["counts"] for r in observations], separators=(",", ":")).encode()
+    ).hexdigest()
     banks = [gate.weights(51 + i) for i in range(4)]
     gen = torch.Generator(device="cuda").manual_seed(13061)
     hidden = (
         torch.randn((168, 2880), dtype=torch.float32, device="cuda", generator=gen)
         * 0.1
     ).bfloat16()
-    routers = {p: gate.logits(p, gen).bfloat16() for p in patterns}
+    routers = {p: gate.logits(p, gen).bfloat16() for p in patterns if p != "served"}
+    served_routers = [
+        measured.logits(r, dtype=torch.bfloat16, device="cuda") for r in observations
+    ]
     a13 = torch.tensor(0.0073, dtype=torch.float32, device="cuda")
     a2 = torch.tensor(0.125, dtype=torch.float32, device="cuda")
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -49,12 +57,34 @@ def main():
             reference_fused_gather_quant=True,
             reference_kernel_gather=False,
             source_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            histogram_dataset_sha256=dataset_sha,
         )
         with args.output.open("a") as stream:
             stream.write(json.dumps(row) + "\n")
         print(json.dumps(row), flush=True)
 
-    def call(pattern, bank, buffers):
+    def call(pattern, context, buffers):
+        bank = context % 4
+        if pattern == "served":
+            stages, audit = gate.call_stages(
+                front,
+                moe,
+                route,
+                hidden,
+                served_routers[context],
+                a13,
+                a2,
+                banks[bank][1],
+                buffers,
+            )
+            observation = observations[context]
+            audit.update(
+                observation_index=context,
+                sample=observation["sample"],
+                layer=observation["layer"],
+                bank=bank,
+            )
+            return stages[-1], audit, stages[6]
         audit = gate.LaunchAudit(kernel, buffers)
         with gate.buffer_config(moe, buffers), patch.object(
             moe, "_moe_gemm_a8w4_decode_gluon", audit
@@ -70,17 +100,39 @@ def main():
                 **banks[bank][1],
             )
         assert len(audit.fc1_inputs) == len(audit.raw_fc2) == 1
-        return output, audit.summary()
+        return output, audit.summary(), None
 
     with gate.b12_config(front, moe, route):
-        stock = {p: [call(p, i, 3)[0] for i in range(4)] for p in patterns}
+
+        def contexts(pattern):
+            return 720 if pattern == "served" else 32
+
+        def verify_counts(pattern, captured):
+            if pattern == "served":
+                assert len(captured) == 720
+                for index, (_, _, histogram) in enumerate(captured):
+                    measured.check_counts(histogram, observations[index])
+
+        stock = {}
+        for pattern in patterns:
+            captured = [
+                call(pattern, i, 3) for i in range(720 if pattern == "served" else 4)
+            ]
+            verify_counts(pattern, captured)
+            stock[pattern] = [result for result, _, _ in captured]
+        del captured
         for buffers in (3, 2, 1):
-            audits = []
+            audits, histogram_audits = [], []
             for pattern in patterns:
-                for bank in range(4):
-                    result, audit = call(pattern, bank, buffers)
-                    gate.exact(result, stock[pattern][bank])
-                    audits.append(audit)
+                captured = [
+                    call(pattern, index, buffers)
+                    for index in range(720 if pattern == "served" else 4)
+                ]
+                verify_counts(pattern, captured)
+                for index, (result, audit, _) in enumerate(captured):
+                    gate.exact(result, stock[pattern][index])
+                    (histogram_audits if pattern == "served" else audits).append(audit)
+            del captured
             save(
                 dict(
                     kind="correctness",
@@ -90,6 +142,10 @@ def main():
                     banks=4,
                     final_exact=True,
                     audits=audits,
+                    served_histogram_audits=histogram_audits,
+                    observed_counts=[r["counts"] for r in observations],
+                    observed_counts_sha256=counts_sha,
+                    observed_counts_exact=True,
                 )
             )
 
@@ -100,15 +156,21 @@ def main():
             graph = torch.cuda.CUDAGraph()
             audits = []
             with torch.cuda.graph(graph):
-                captured = [call(pattern, i % 4, buffers) for i in range(32)]
-            outputs = [result for result, audit in captured]
-            audits.extend(audit for result, audit in captured)
+                captured = [call(pattern, i, buffers) for i in range(contexts(pattern))]
+            outputs = [result for result, _, _ in captured]
+            audits.extend(audit for _, audit, _ in captured)
+            calls_per_sample = contexts(pattern) * 8
             try:
-                gate.poison(outputs)
+                gate.poison(
+                    outputs + [hist for _, _, hist in captured if hist is not None]
+                )
                 graph.replay()
                 torch.cuda.synchronize()
                 for i, result in enumerate(outputs):
-                    gate.exact(result, stock[pattern][i % 4])
+                    gate.exact(
+                        result, stock[pattern][i if pattern == "served" else i % 4]
+                    )
+                verify_counts(pattern, captured)
                 for _ in range(3):
                     graph.replay()
                 torch.cuda.synchronize()
@@ -132,9 +194,9 @@ def main():
                     end.record()
                     end.synchronize()
                     elapsed = start.elapsed_time(end)
-                    samples.append(elapsed * 1000 / 256)
+                    samples.append(elapsed * 1000 / calls_per_sample)
                     gpu_ms += elapsed
-                    completed_calls += 256
+                    completed_calls += calls_per_sample
                 finish = time.time()
                 save(
                     dict(
@@ -146,15 +208,19 @@ def main():
                     )
                 )
                 for i, result in enumerate(outputs):
-                    gate.exact(result, stock[pattern][i % 4])
+                    gate.exact(
+                        result, stock[pattern][i if pattern == "served" else i % 4]
+                    )
+                verify_counts(pattern, captured)
             finally:
                 graph.reset()
             assert (
-                type(completed_calls) is int and completed_calls == len(samples) * 256
+                type(completed_calls) is int
+                and completed_calls == len(samples) * calls_per_sample
             )
             assert (
-                gpu_ms == sum(samples) * 256 / 1000
-                or abs(gpu_ms - sum(samples) * 256 / 1000) < 1e-8
+                gpu_ms == sum(samples) * calls_per_sample / 1000
+                or abs(gpu_ms - sum(samples) * calls_per_sample / 1000) < 1e-8
             )
             return dict(
                 phase=phase,
@@ -163,7 +229,13 @@ def main():
                 samples_us=samples,
                 gpu_ms=gpu_ms,
                 calls=completed_calls,
-                calls_per_sample=256,
+                calls_per_sample=calls_per_sample,
+                captured_calls=contexts(pattern),
+                served_histogram_replay=pattern == "served",
+                observed_counts_exact=pattern == "served",
+                observed_counts_sha256=counts_sha if pattern == "served" else None,
+                observed_count_checks=1440 if pattern == "served" else 0,
+                peak_allocated_bytes=torch.cuda.max_memory_allocated(),
                 start_epoch_s=begin,
                 end_epoch_s=finish,
                 poisoned_graph_exact=True,

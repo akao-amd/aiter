@@ -12,6 +12,98 @@ from unittest.mock import patch
 import torch
 
 from ow_bench import sparse_fc1_buffers_common as gate
+from ow_bench import routing_histogram_replay as measured
+
+
+def measured_gate(front, moe, route):
+    observations, dataset_sha = measured.dataset()
+    banks = [gate.weights(seed) for seed in (151, 152)]
+    changed_banks = [gate.weights(seed) for seed in (251, 252)]
+    originals = [
+        {k: v.clone() for k, v in kw.items() if isinstance(v, torch.Tensor)}
+        for _, kw in banks
+    ]
+    routers = [
+        measured.logits(r, dtype=torch.bfloat16, device="cuda") for r in observations
+    ]
+    gen = torch.Generator(device="cuda").manual_seed(6301)
+    original_hidden = (
+        torch.randn((168, 2880), dtype=torch.float32, device="cuda", generator=gen)
+        * 0.1
+    ).bfloat16()
+    hidden = original_hidden.clone()
+    router = routers[0].clone()
+    a13 = torch.tensor(0.0073, dtype=torch.float32, device="cuda")
+    a2 = torch.tensor(0.125, dtype=torch.float32, device="cuda")
+    cases, witnesses = [], []
+    with gate.b12_config(front, moe, route):
+        for index, observation in enumerate(observations):
+            bank = index % 2
+            kwargs, changed = banks[bank][1], changed_banks[bank][1]
+            for buffers in (3, 2, 1):
+                hidden.copy_(original_hidden)
+                router.copy_(routers[index])
+                a13.fill_(0.0073)
+                a2.fill_(0.125)
+                for key, value in originals[bank].items():
+                    kwargs[key].copy_(value)
+                identity = dict(
+                    observation_index=index,
+                    sample=observation["sample"],
+                    layer=observation["layer"],
+                    bank=bank,
+                    tested_buffers=buffers,
+                )
+
+                def call(selected):
+                    outputs, audit = gate.call_stages(
+                        front, moe, route, hidden, router, a13, a2, kwargs, selected
+                    )
+                    witnesses.append(
+                        identity | dict(selected_buffers=selected, **audit)
+                    )
+                    return outputs
+
+                candidate, reference = call(buffers), call(3)
+                gate.compare(candidate, reference)
+                measured.check_counts(candidate[6], observation)
+                torch.cuda.synchronize()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    replay = call(buffers)
+                try:
+                    for changed_input in (False, True):
+                        expected_observation = observation
+                        if changed_input:
+                            hidden.mul_(0.5)
+                            next_index = (index + 1) % len(observations)
+                            router.copy_(routers[next_index])
+                            expected_observation = observations[next_index]
+                            a13.fill_(0.0137)
+                            a2.fill_(0.3)
+                            for key, value in changed.items():
+                                if isinstance(value, torch.Tensor):
+                                    kwargs[key].copy_(value)
+                        expected = call(3)
+                        gate.poison(replay)
+                        for _ in range(3):
+                            graph.replay()
+                        torch.cuda.synchronize()
+                        gate.compare(replay, expected)
+                        measured.check_counts(replay[6], expected_observation)
+                finally:
+                    graph.reset()
+                cases.append(
+                    identity
+                    | dict(
+                        status="pass",
+                        exact_stages=16,
+                        original_and_changed_observed_counts_exact=True,
+                        live_input_router_weight_scale_bias_poisoned_graph_exact=True,
+                    )
+                )
+    assert len(cases) == 2160 and len(witnesses) == 10800
+    return cases, witnesses, dataset_sha
 
 
 def main():
@@ -116,12 +208,16 @@ def main():
                     )
             del prepared, replacement, original
     assert len(records) == 120 and len(witnesses) == 600
+    measured_cases, measured_witnesses, dataset_sha = measured_gate(front, moe, route)
     result = dict(
         brief="v1 + Amendment1",
         status="pass",
         cases=records,
         stages=list(gate.STAGES),
         witnesses=witnesses,
+        served_histogram_cases=measured_cases,
+        served_histogram_witnesses=measured_witnesses,
+        histogram_dataset_sha256=dataset_sha,
         reference="Actual B12 loader/Quark/frontend with FC1 NB3; both gather paths, sparse/packed/zero-tail FC1 and FC2 weight K1440",
         scope="Benchmark-only config getter patch: paired FC1 NB3/2/1; no production selector/config change",
     )
@@ -130,7 +226,14 @@ def main():
         json.dump(result, stream, indent=2)
         stream.write("\n")
     print(
-        json.dumps(dict(status="pass", cases=len(records), witnesses=len(witnesses))),
+        json.dumps(
+            dict(
+                status="pass",
+                cases=len(records) + len(measured_cases),
+                witnesses=len(witnesses) + len(measured_witnesses),
+                histogram_cases=len(measured_cases),
+            )
+        ),
         flush=True,
     )
 

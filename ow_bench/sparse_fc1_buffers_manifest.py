@@ -38,6 +38,8 @@ def main():
         "aiter/ops/triton/_gluon_kernels/gfx1250/moe/moe_op_gemm_a8w4.py",
         "aiter/ops/triton/configs/gfx1250/gluon/moe/a8w4/DEFAULT.json",
         "ow_bench/sparse_fc1_buffers_common.py",
+        "ow_bench/routing_histogram_replay.py",
+        "ow_bench/data/d62r1_moe_histograms.json",
         "ow_bench/sparse_fc1_buffers_config.py",
         "ow_bench/sparse_fc1_buffers_energy.py",
         "ow_bench/sparse_fc1_buffers_serving.py",
