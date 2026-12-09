@@ -88,3 +88,19 @@ def test_routing_decode_exact(monkeypatch, batch, pattern, dtype):
     assert_exact(replay_result, changed_stock)
 
 
+@pytest.mark.parametrize("batch", [17, 168, 256])
+@pytest.mark.parametrize("pattern", ["tied", "concentrated", "random"])
+def test_preselected_routes_without_bitmatrix(monkeypatch, batch, pattern):
+    if get_arch() != "gfx1250":
+        pytest.skip("requires gfx1250 decode sort")
+    mod = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
+    from aiter.ops.triton.moe.moe_routing.topk import topk
+
+    logits = make_logits(batch, pattern, torch.bfloat16)
+    gates, ids, _ = topk(logits, 4, weights_dtype=torch.float32, ids_dtype=torch.int32)
+    candidate = mod.routing_from_topk(gates, ids)
+    monkeypatch.setattr(mod, "_FUSED_ROUTING_DECODE", True)
+    stock = mod.routing(logits, 4)
+    torch.testing.assert_close(candidate[0].gate_scal, stock[0].gate_scal.float(), rtol=0, atol=0)
+    for actual, expected in zip(tensors(candidate)[1:], tensors(stock)[1:]):
+        torch.testing.assert_close(actual.to(torch.int32), expected.to(torch.int32), rtol=0, atol=0)

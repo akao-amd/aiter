@@ -810,6 +810,28 @@ def unified_attention(
             else:
                 assert False, f"No gluon subwrapper for {DEVICE_ARCH}"
         else:
+            fused = None
+            if (
+                _UA_DECODE_2H_FUSED_REDUCE
+                and split_decode is _unified_attention_decode_2h
+                and NUM_SEGMENTS > 1
+                and not skip_reduce
+                and not epilogue
+                and segm_tiles is None
+                and is_reduce_gluon_available(params, NUM_SEGMENTS, backend)
+            ):
+                fused = _decode_2h_fused_reduce_args(params, NUM_SEGMENTS, params.out)
+            if fused is not None:
+                split_decode(
+                    params,
+                    segm_output,
+                    segm_max,
+                    segm_expsum,
+                    NUM_SEGMENTS,
+                    TILE_SIZE,
+                    fused_reduce=fused,
+                )
+                return final_out
             split_decode(
                 params,
                 segm_output,
@@ -1163,7 +1185,13 @@ def _gfx1250_primary_decode_split(
 
 
 def _unified_attention_decode_2h(
-    params: _UAParams, segm_output, segm_max, segm_expsum, NUM_SEGMENTS, TILE_SIZE
+    params: _UAParams,
+    segm_output,
+    segm_max,
+    segm_expsum,
+    NUM_SEGMENTS,
+    TILE_SIZE,
+    fused_reduce=None,
 ):
     # TILE_SIZE is 64 here (decode_2h_supported); the producers share one signature.
     # Its own table: the attn_3d one-head entry's num_stages does not fit this producer.
@@ -1198,6 +1226,44 @@ def _unified_attention_decode_2h(
         num_warps=config["num_warps"],
         num_stages=config["num_stages"],
         waves_per_eu=config["waves_per_eu"],
+        **(fused_reduce or {}),
+    )
+
+
+# AITER_UA_DECODE_2H_FUSED_REDUCE=1: where the gfx1250 gluon reduce would follow the two-KV-head producer, the
+# producer's last-finishing segment of each (seq, head pair) merges the partials itself (one counter add per
+# program, no wait, no barrier), and the reduce launch is skipped. Default off.
+_UA_DECODE_2H_FUSED_REDUCE = os.environ.get("AITER_UA_DECODE_2H_FUSED_REDUCE", "0") == "1"
+_DECODE_2H_COUNTERS = {}
+
+
+def _decode_2h_counters(device, n: int):
+    """Zeroed int32 arrival counters, kept per device and re-armed by the kernel itself. Grown only outside
+    graph capture; None if a capture needs more than exist (the caller then keeps the reduce launch)."""
+    buf = _DECODE_2H_COUNTERS.get(device)
+    if buf is None or buf.numel() < n:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        buf = torch.zeros(max(n, 8192), dtype=torch.int32, device=device)
+        _DECODE_2H_COUNTERS[device] = buf
+    return buf
+
+
+def _decode_2h_fused_reduce_args(params: _UAParams, NUM_SEGMENTS, out):
+    counters = _decode_2h_counters(params.q.device, params.num_seqs * (params.num_query_heads // 16))
+    if counters is None:
+        return None
+    return dict(
+        out_ptr=out,
+        out_stride_0=out.stride(0),
+        out_stride_1=out.stride(1),
+        out_scale_ptr=params.output_scale,
+        counter_ptr=counters,
+        FUSED_REDUCE=True,
+        SEG_PAD=triton.next_power_of_2(NUM_SEGMENTS),
+        IS_FP8_OUT=out.dtype == e4m3_dtype,
+        FP8_MIN=torch.finfo(e4m3_dtype).min,
+        FP8_MAX=torch.finfo(e4m3_dtype).max,
     )
 
 

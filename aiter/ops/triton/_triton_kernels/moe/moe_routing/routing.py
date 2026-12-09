@@ -361,10 +361,17 @@ def _combined_routing_fused(
         )
 
 
-_combined_routing_decode_repr = make_kernel_repr(
+_decode_base_repr = make_kernel_repr(
     "_combined_routing_decode",
     ["BLOCK_TOKENS", "BLOCK_EXPERT_TILES", "BLOCK_MAP"],
 )
+
+
+def _combined_routing_decode_repr(specialization):
+    name = _decode_base_repr(specialization)
+    if not specialization.constants.get("READ_BITMATRIX", True):
+        name += "_PRESELECTED_TOP4_1"
+    return name
 
 
 @triton.jit(repr=_combined_routing_decode_repr)
@@ -386,6 +393,7 @@ def _combined_routing_decode(
     BLOCK_TOKENS: tl.constexpr,
     BLOCK_EXPERT_TILES: tl.constexpr,
     BLOCK_MAP: tl.constexpr,
+    READ_BITMATRIX: tl.constexpr = True,
 ):
     """Sort top4 gates for 128 experts without cross-program dependencies."""
     expert_id = tl.program_id(0)
@@ -422,12 +430,20 @@ def _combined_routing_decode(
 
     if n_rows == 0:
         return
-    expert_bits = tl.load(
-        Bitmatrix + (expert_id // 32) * stride_bn + tokens * stride_bm,
-        mask=tokens < n_tokens,
-        other=0,
-    )
-    belongs = ((expert_bits >> (expert_id % 32)) & 1) != 0
+    if READ_BITMATRIX:
+        expert_bits = tl.load(
+            Bitmatrix + (expert_id // 32) * stride_bn + tokens * stride_bm,
+            mask=tokens < n_tokens,
+            other=0,
+        )
+        belongs = ((expert_bits >> (expert_id % 32)) & 1) != 0
+    else:
+        slots = tl.arange(0, 4)
+        selected = tl.load(
+            ExptIndx + tokens[:, None] * 4 + slots[None, :],
+            mask=tokens[:, None] < n_tokens, other=-1,
+        )
+        belongs = tl.sum((selected == expert_id).to(tl.int32), axis=1) != 0
     # Each token selects an expert once. Its four ids are sorted by expert.
     middle = tl.load(ExptIndx + tokens * 4 + 2, mask=belongs, other=0)
     slot_base = tl.where(middle <= expert_id, 2, 0)

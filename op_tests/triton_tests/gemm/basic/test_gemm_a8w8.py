@@ -580,3 +580,102 @@ def test_legacy_gluon_import_path_warns():
         mod = importlib.import_module(legacy)
 
     assert mod.gemm_a8w8.__module__ == "aiter.ops.triton.gemm.basic.gemm_a8w8"
+
+
+def _rope_kv_ptpc_quant(t):
+    s = (t.float().abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(1e-10)
+    return (t.float() / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn), s.float()
+
+
+def _rope_kv_reference(qkv, pos, cos_sin, slot, swa, kc, vc, ks, vs, q_dtype, qs, kvs, d):
+    """gemm_a8w8 BF16 qkv -> NeoX RoPE + paged FP8 KV write, as the separate RoPE + KV-cache kernel does it."""
+    half = d // 2
+    t = qkv.shape[0]
+    cos = cos_sin[pos.long(), :half][:, None, :]
+    sin = cos_sin[pos.long(), half:][:, None, :]
+
+    def rope(x):
+        x = x.float()
+        x1, x2 = x[..., :half], x[..., half:]
+        return torch.cat([x1 * cos + -x2 * sin, x2 * cos + x1 * sin], -1)
+
+    q = rope(qkv[:, :qs].view(t, -1, d))
+    k = rope(qkv[:, qs : qs + kvs].view(t, -1, d))
+    v = qkv[:, qs + kvs :].view(t, -1, d).float()
+    if q_dtype == torch.float8_e4m3fn:
+        q = q.clamp(-448.0, 448.0)
+    out = qkv.clone()
+    out[:, qs : qs + kvs] = k.reshape(t, -1).to(qkv.dtype)
+    s = slot.long()
+    if swa is not None:
+        s = torch.where(s >= 0, swa[s.clamp(min=0)], -1).long()
+    live = s >= 0
+    page, row = s[live] // kc.shape[1], s[live] % kc.shape[1]
+    kc, vc = kc.clone(), vc.clone()
+    kc[page, row] = (k[live] * (1 / ks)).to(kc.dtype)
+    vc[page, row] = (v[live] * (1 / vs)).to(vc.dtype)
+    return out, q.reshape(t, -1).to(q_dtype), kc, vc
+
+
+def _assert_fp8_close(got, ref):
+    """FP32 contraction may move a value across one e4m3 rounding boundary; anything more is a bug."""
+    g, r = got.float(), ref.float()
+    diff = (g != r) & ~(torch.isnan(g) & torch.isnan(r))
+    assert diff.float().mean().item() <= 2e-3, diff.float().mean().item()
+    torch.testing.assert_close(g[diff], r[diff], rtol=0.13, atol=2.0**-9)
+
+
+@pytest.mark.parametrize("m", [1, 37, 168, 200])
+@pytest.mark.parametrize("q_dtype", [torch.float8_e4m3fn, torch.bfloat16])
+@pytest.mark.parametrize("swa", [False, True])
+def test_gemm_a8w8_rope_kv_gfx1250(m, q_dtype, swa):
+    """The ROPE_KV epilogue (one launch) equals gemm_a8w8 followed by RoPE + the paged KV write, incl. skipped (-1)
+    slots, a sliding-window slot re-map and rows past M in the last M tile."""
+    if DEVICE_ARCH not in ("gfx1250", "gfx1250-strict"):
+        pytest.skip("The Gluon PTPC kernel requires gfx1250.")
+    from aiter.ops.triton.gemm.basic.gemm_a8w8 import gemm_a8w8_rope_kv
+
+    torch.manual_seed(1)
+    qh, kh, d, k, page, pages = 32, 4, 64, 2880, 64, 16
+    qs, kvs = qh * d, kh * d
+    n = qs + 2 * kvs
+    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+    w = torch.randn(n, k, dtype=torch.bfloat16, device="cuda") * 0.02
+    bias = torch.randn(n, dtype=torch.bfloat16, device="cuda")
+    xq, xs = _rope_kv_ptpc_quant(x)
+    wq, ws = _rope_kv_ptpc_quant(w)
+    xs, ws = xs.view(-1).contiguous(), ws.view(-1).contiguous()
+    pos = torch.randint(0, 4096, (m,), device="cuda", dtype=torch.int64)
+    inv_freq = 1.0 / (150000.0 ** (torch.arange(0, d, 2, device="cuda").float() / d))
+    ang = torch.arange(4096, device="cuda").float()[:, None] * inv_freq[None, :]
+    cos_sin = torch.cat([ang.cos() * 1.2, ang.sin() * 1.2], -1).contiguous()
+    slot = torch.randperm(pages * page, device="cuda")[:m].to(torch.int64)
+    slot[:: max(1, m // 3)] = -1  # padded rows write nothing
+    swa_map = torch.randperm(pages * page, device="cuda").to(torch.int64) if swa else None
+    kc = torch.zeros(pages, page, kh, d, device="cuda").to(torch.float8_e4m3fn)
+    vc = torch.zeros_like(kc)
+    ks = torch.tensor(0.5, device="cuda")
+    vs = torch.tensor(0.25, device="cuda")
+    q_out = torch.empty(m, qs, dtype=q_dtype, device="cuda")
+
+    qkv0 = triton_gemm_a8w8(xq, wq, xs, ws, bias, torch.bfloat16, backend="gluon")
+    ref_qkv, ref_q, ref_kc, ref_vc = _rope_kv_reference(
+        qkv0, pos, cos_sin, slot, swa_map, kc, vc, ks, vs, q_dtype, qs, kvs, d
+    )
+    qkv = gemm_a8w8_rope_kv(
+        xq, wq, xs, ws, bias, positions=pos, cos_sin=cos_sin, q_size=qs, kv_size=kvs, head_dim=d, q_out=q_out,
+        key_cache=kc, value_cache=vc, slot_mapping=slot, k_scale=ks, v_scale=vs, swa_slot_mapping=swa_map,
+        write_k_out=True,
+    )
+    # q and v columns: the plain GEMM result, bit for bit (same kernel and config, REGISTER_STORE 0 at these M)
+    torch.testing.assert_close(qkv[:, :qs], qkv0[:, :qs], rtol=0, atol=0)
+    torch.testing.assert_close(qkv[:, qs + kvs :], qkv0[:, qs + kvs :], rtol=0, atol=0)
+    torch.testing.assert_close(
+        qkv[:, qs : qs + kvs].float(), ref_qkv[:, qs : qs + kvs].float(), rtol=1e-2, atol=1e-2
+    )
+    if q_dtype == torch.bfloat16:
+        torch.testing.assert_close(q_out.float(), ref_q.float(), rtol=1e-2, atol=1e-2)
+    else:
+        _assert_fp8_close(q_out, ref_q)
+    _assert_fp8_close(kc, ref_kc)
+    _assert_fp8_close(vc, ref_vc)

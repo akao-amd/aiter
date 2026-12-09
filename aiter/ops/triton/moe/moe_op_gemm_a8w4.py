@@ -70,6 +70,8 @@ _MOE_GENERAL_FC1_SHAPES = {(3072, 2944): 2880, (5888, 2944): 5760}
 _MOE_GENERAL_FC2_SHAPES = {(2880, 1536): 1440, (2880, 2944): 2880}
 # Decode-sized routed row counts only (graph bs <= 168 at top-4).
 _MOE_GENERAL_MAX_M = 672
+# MORI's c168 receive bound rounds to 192 rows at top-4.
+_MOE_EP_MAX_M = 768
 
 # Bound declared-zero FC1 columns in the primary sparse decode descriptors.
 _FC1_WEIGHT_N_BOUND = os.environ.get("AITER_GPT_OSS_FC1_WEIGHT_N_BOUND", "0") == "1"
@@ -447,8 +449,8 @@ def moe_gemm_a8w4(
         Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
 
     ``zero_padded_N`` declares zero trailing weights and bias. The narrow
-    gfx1250 FC1 shortcut requires finite inputs/scales and positive static
-    quant scales. It retains the physical output width.
+    gfx1250 FC1 shortcut requires finite routed inputs/scales and positive
+    static quant scales. It retains the physical output width.
     ``zero_padded_K`` declares zero trailing weight columns. The narrow
     gfx1250 FC2 shortcut retains matrix K and scale storage. Inputs and
     scales must be finite. Other shapes use the full weight descriptor.
@@ -532,10 +534,21 @@ def moe_gemm_a8w4(
     # Pair BM16 routing blocks only for the measured c168 TP2 up projection
     # (plus, with AITER_GPT_OSS_MOE_GENERAL fc1, the other gpt-oss decode FC1s).
     row_tile_factor = 1
-    paired_shape = (M == 672 and N == 3072 and K == 2944) or (
+    # E64 EP requires the caller's loader-proven full-intermediate zero tail.
+    ep_fc1 = (
         _MOE_GENERAL_FC1
-        and 0 < M <= _MOE_GENERAL_MAX_M
-        and (N, K) in _MOE_GENERAL_FC1_SHAPES
+        and routing_data.n_expts_tot == 64
+        and 0 < M <= _MOE_EP_MAX_M
+        and (N, K, zero_padded_N) == (5888, 2944, 5760)
+    )
+    paired_shape = (
+        (M == 672 and N == 3072 and K == 2944)
+        or (
+            _MOE_GENERAL_FC1
+            and 0 < M <= _MOE_GENERAL_MAX_M
+            and (N, K) in _MOE_GENERAL_FC1_SHAPES
+        )
+        or ep_fc1
     )
     if (
         _32K_MOE_UP_ROW_TILES
@@ -544,7 +557,7 @@ def moe_gemm_a8w4(
         and config["persistent_iters"] <= 1
         and paired_shape
         and apply_swiglu_matmul
-        and routing_data.n_expts_tot == 128
+        and (routing_data.n_expts_tot == 128 or ep_fc1)
         and routing_data.n_expts_act == 4
         and config["num_ctas"] == 1
         and config["split_k"] == 1
@@ -730,16 +743,23 @@ def moe_gemm_a8w4(
     # Keep N and the output allocation at their physical padded widths.
     # pid grid
     weight_k_limit = 0
+    ep_fc2 = (
+        _MOE_GENERAL_FC2
+        and routing_data.n_expts_tot == 64
+        and gate_valid is not None
+        and 0 < M <= _MOE_EP_MAX_M
+        and (N, K, zero_padded_K) == (2880, 2944, 2880)
+    )
     fc2_general = (
         _MOE_GENERAL_FC2
         and use_gluon
         and block_m == 16
-        and 0 < M <= _MOE_GENERAL_MAX_M
+        and (0 < M <= _MOE_GENERAL_MAX_M or ep_fc2)
         and (N, K) in _MOE_GENERAL_FC2_SHAPES
         and not apply_swiglu_matmul
     )
     if fc2_general and "weight_k_tiles" in config:
-        # TP1 FC2 K2944 is not a multiple of BK256 (CLAMP_BOUNDS, which the
+        # FC2 K2944 is not a multiple of BK256 (CLAMP_BOUNDS, which the
         # weight-K kernel excludes): take the configured BK128 tiles instead.
         config = dict(config)
         config.update(
@@ -762,7 +782,7 @@ def moe_gemm_a8w4(
         and get_arch() == "gfx1250"
         and block_m == 16
         and not apply_swiglu_matmul
-        and routing_data.n_expts_tot == 128
+        and (routing_data.n_expts_tot == 128 or ep_fc2)
         and routing_data.n_expts_act == 4
         and config["num_ctas"] == 1
         and config["persistent_iters"] == 1
@@ -780,7 +800,7 @@ def moe_gemm_a8w4(
         and out_dtype == torch.bfloat16
         and gather_indx is None
         and ep_scatter is None
-        and gate_valid is None
+        and (gate_valid is None or ep_fc2)
         and x_static_scale is not None
         and quant_static_scale is None
     ):

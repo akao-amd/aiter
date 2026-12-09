@@ -1232,6 +1232,68 @@ def kernel_unified_attention(
         )
 
 
+@triton.jit
+def _decode_2h_last_arriver_reduce(
+    out_ptr,
+    out_stride_0,
+    out_stride_1,
+    out_scale_ptr,
+    counter_ptr,
+    segm_output_ptr,
+    segm_max_ptr,
+    segm_expsum_ptr,
+    seq_idx,
+    pair_idx,
+    q_head,
+    act_num_segments,
+    num_query_heads: tl.constexpr,
+    S: tl.constexpr,
+    SEG_PAD: tl.constexpr,
+    HD: tl.constexpr,
+    IS_FP8_OUT: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """Split-KV merge by the last of the (seq, head pair)'s active segments to finish: one acq_rel counter add
+    per program, no waiting. The merge is reduce_segments_gluon's (log-sum-exp over the active segments,
+    0 for an empty sum, x 1/out_scale, FP8 clamp that propagates NaN). The last arriver re-arms the counter."""
+    tl.debug_barrier()  # every wave's partial stores precede the release
+    cnt = counter_ptr + seq_idx * (num_query_heads // 16) + pair_idx
+    old = tl.atomic_add(cnt, 1, sem="acq_rel", scope="gpu")
+    if old == act_num_segments - 1:
+        tl.atomic_xchg(cnt, 0, sem="relaxed", scope="gpu")
+        offs_s = tl.arange(0, SEG_PAD)
+        offs_d = tl.arange(0, HD)
+        seg_ok = offs_s < act_num_segments
+        hs = seq_idx.to(tl.int64) * (num_query_heads * S) + q_head[:, None] * S + offs_s[None, :]
+        segm_max = tl.load(segm_max_ptr + hs, mask=seg_ok[None, :], other=float("-inf"), cache_modifier=".cg")
+        overall_max = tl.max(segm_max, axis=1)
+        # segments summed in index order, as the gluon reduce does in-thread (bit-equal merge)
+        h0 = seq_idx.to(tl.int64) * (num_query_heads * S) + q_head * S
+        overall_expsum = tl.zeros([16], dtype=tl.float32)
+        acc = tl.zeros([16, HD], dtype=tl.float32)
+        for s in tl.static_range(S):
+            ok = s < act_num_segments
+            m_s = tl.load(segm_max_ptr + h0 + s, mask=ok, other=float("-inf"), cache_modifier=".cg")
+            e_s = tl.load(segm_expsum_ptr + h0 + s, mask=ok, other=0.0, cache_modifier=".cg")
+            o_s = tl.load(
+                segm_output_ptr + (h0 + s)[:, None] * HD + offs_d[None, :],
+                mask=ok,
+                other=0.0,
+                cache_modifier=".cg",
+            )
+            r_s = tl.math.exp2(m_s - overall_max)
+            overall_expsum = overall_expsum + e_s * r_s
+            acc = acc + o_s * r_s[:, None]
+        acc = tl.where(overall_expsum[:, None] == 0.0, 0.0, acc / overall_expsum[:, None])
+        if out_scale_ptr is not None:
+            acc = acc * (1.0 / tl.load(out_scale_ptr))
+        if IS_FP8_OUT:
+            acc = tl.clamp(acc, FP8_MIN, FP8_MAX, propagate_nan=tl.PropagateNan.ALL)
+        o = seq_idx.to(tl.int64) * out_stride_0 + q_head[:, None] * out_stride_1 + offs_d[None, :]
+        tl.store(out_ptr + o, acc.to(out_ptr.dtype.element_ty))
+
+
 kernel_unified_attention_decode_2h_repr = make_kernel_repr(
     "kernel_unified_attention_decode_2h",
     [
@@ -1244,6 +1306,13 @@ kernel_unified_attention_decode_2h_repr = make_kernel_repr(
         "USE_SINKS",
     ],
 )
+_decode_2h_base_repr = kernel_unified_attention_decode_2h_repr
+
+
+def kernel_unified_attention_decode_2h_repr(specialization):  # noqa: F811
+    name = _decode_2h_base_repr(specialization)
+    return name + "_FUSED_REDUCE" if specialization.constants.get("FUSED_REDUCE", False) else name
+
 
 
 @triton.jit(repr=kernel_unified_attention_decode_2h_repr)
@@ -1272,6 +1341,17 @@ def kernel_unified_attention_decode_2h(
     NUM_SEGMENTS_PER_SEQ: tl.constexpr,
     USE_SINKS: tl.constexpr,
     IS_Q_FP8: tl.constexpr,
+    # FUSED_REDUCE: the last segment of a (seq, head pair) to finish merges the partials (no reduce launch)
+    out_ptr=None,  # [num_seqs, num_query_heads, 64] (bf16 or fp8)
+    out_stride_0=0,
+    out_stride_1=0,
+    out_scale_ptr=None,  # float32 or None
+    counter_ptr=None,  # int32 [>= num_seqs * num_query_heads // 16], zero between calls
+    FUSED_REDUCE: tl.constexpr = False,
+    SEG_PAD: tl.constexpr = 2,
+    IS_FP8_OUT: tl.constexpr = False,
+    FP8_MIN: tl.constexpr = -448.0,
+    FP8_MAX: tl.constexpr = 448.0,
 ):
     """GQA-8, head size 64, page 64, all-decode split-KV producer for two adjacent KV heads.
 
@@ -1294,6 +1374,14 @@ def kernel_unified_attention_decode_2h(
     tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE)
     segm_tile_start = segm_idx * tiles_per_segment
     if segm_tile_start * TILE >= seq_len:
+        if FUSED_REDUCE:
+            # an empty sequence (graph padding) has no active segment to merge: segment 0 writes zeros (the
+            # reduce launch's 0/0 gives NaN there; nothing would write the row otherwise)
+            if (seq_len == 0) & (segm_idx == 0):
+                zh = pair_idx * 16 + tl.arange(0, 16)
+                zd = tl.arange(0, HD)
+                zo = seq_idx.to(tl.int64) * out_stride_0 + zh[:, None] * out_stride_1 + zd[None, :]
+                tl.store(out_ptr + zo, tl.zeros([16, HD], dtype=out_ptr.dtype.element_ty))
         return
     num_tiles = cdiv_fn(seq_len, TILE)
     tile_end = tl.minimum(segm_tile_start + tiles_per_segment, num_tiles)
@@ -1385,6 +1473,28 @@ def kernel_unified_attention_decode_2h(
     )
     tl.store(segm_max_ptr + segm_offset, M)
     tl.store(segm_expsum_ptr + segm_offset, L)
+    if FUSED_REDUCE:
+        _decode_2h_last_arriver_reduce(
+            out_ptr,
+            out_stride_0,
+            out_stride_1,
+            out_scale_ptr,
+            counter_ptr,
+            segm_output_ptr,
+            segm_max_ptr,
+            segm_expsum_ptr,
+            seq_idx,
+            pair_idx,
+            q_head,
+            cdiv_fn(num_tiles, tiles_per_segment),
+            num_query_heads,
+            NUM_SEGMENTS_PER_SEQ,
+            SEG_PAD,
+            HD,
+            IS_FP8_OUT,
+            FP8_MIN,
+            FP8_MAX,
+        )
 
 
 _reduce_segments_repr = make_kernel_repr(

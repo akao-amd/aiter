@@ -215,10 +215,12 @@ def _gemm_a8w8_ptpc_gfx1250(
     config: dict | None,
     skip_reduce: bool,
     w_k_tail_negated: bool = False,
+    rope_kv: dict | None = None,
 ) -> torch.Tensor:
     """Launch the gfx1250 Gluon PTPC kernel: x is (M, K) FP8 and w is (N, K) FP8.
 
     w_k_tail_negated: w comes from gemm_a8w8_negate_w_k_tail.
+    rope_kv: the attention QKV-front epilogue (see gemm_a8w8_rope_kv).
     """
     from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8_ptpc import (
         _KERNEL_MAP,
@@ -244,6 +246,11 @@ def _gemm_a8w8_ptpc_gfx1250(
             NUM_KSUB=1,
             FUSED_LOAD=0,
         )
+    if rope_kv is not None:
+        # The epilogue works on the single-CTA LDS C tile of the full K: TDM store, no split-K, no split tail.
+        config = dict(config, REGISTER_STORE=0, NUM_KSPLIT=1, SPLIT_TAIL=0, num_ctas=1, CTAS_M=0)
+        if config["kernel_type"] == "compute_bound_persistent":
+            config["kernel_type"] = "compute_bound"
     kernel_type = config["kernel_type"]
     assert (
         kernel_type in _KERNEL_MAP
@@ -448,7 +455,13 @@ def _gemm_a8w8_ptpc_gfx1250(
             max_split=config.get("TAIL_SPLIT_MAX", 4),
         )
     if tail is None:
-        launch(grid, BLOCK_M, BLOCK_N, layouts, {})
+        launch(
+            grid,
+            BLOCK_M,
+            BLOCK_N,
+            layouts,
+            {} if rope_kv is None else _rope_kv_kernel_args(rope_kv, M, N, BLOCK_M, BLOCK_N, num_warps),
+        )
     else:
         num_full, split_m, split_n = tail
         if num_full:
@@ -502,6 +515,123 @@ def _gemm_a8w8_ptpc_gfx1250(
         KERNEL_NAME="_gemm_a8w8_ptpc_reduce_kernel",
     )
     return y
+
+
+def _rope_kv_kernel_args(r: dict, M: int, N: int, block_m: int, block_n: int, num_warps: int) -> dict:
+    from triton.experimental.gluon import language as gl
+
+    q_size, kv_size, d = r["q_size"], r["kv_size"], r["head_dim"]
+    kc, vc, q_out, cos_sin = r["key_cache"], r["value_cache"], r["q_out"], r["cos_sin"]
+    assert N == q_size + 2 * kv_size, (N, q_size, kv_size)
+    assert block_n % d == 0 and q_size % block_n == 0 and kv_size % block_n == 0, (
+        "ROPE_KV needs whole heads of exactly one of q / k / v per BLOCK_N tile",
+        block_n,
+        q_size,
+        kv_size,
+        d,
+    )
+    assert d % 2 == 0 and (d // 2) % 32 == 0, "ROPE_KV layout takes head_dim / 2 in multiples of 32"
+    assert (
+        cos_sin.dtype == torch.float32 and cos_sin.stride(1) == 1 and cos_sin.shape[1] == d
+    ), "NeoX table [max_pos, head_dim] fp32: head_dim / 2 cos then head_dim / 2 sin"
+    assert q_out.dim() == 2 and q_out.shape[0] >= M and q_out.shape[1] == q_size and q_out.stride(1) == 1
+    page = kc.shape[1]
+    for c in (kc, vc):
+        assert (
+            c.dim() == 4 and c.shape[1] == page and c.shape[3] == d and c.stride(3) == 1
+        ), "KV cache [pages, page_size, kv_heads, head_dim] with unit head_dim stride"
+    for t in (r["k_scale"], r["v_scale"]):
+        assert torch.is_tensor(t) and t.numel() == 1 and t.dtype == torch.float32
+    swa = r.get("swa_slot_mapping")
+    # 4 consecutive d per thread; a warp covers 4 rows x 32 columns (one half head)
+    layout = gl.BlockedLayout([1, 4], [4, 8], [num_warps, 1], [1, 0])
+    return dict(
+        pos_ptr=r["positions"],
+        cos_sin_ptr=cos_sin,
+        slot_ptr=r["slot_mapping"],
+        swa_slot_ptr=swa,
+        q_out_ptr=q_out,
+        key_cache_ptr=kc,
+        value_cache_ptr=vc,
+        k_scale_ptr=r["k_scale"],
+        v_scale_ptr=r["v_scale"],
+        stride_cs=cos_sin.stride(0),
+        stride_qo=q_out.stride(0),
+        stride_kc_page=kc.stride(0),
+        stride_kc_tok=kc.stride(1),
+        stride_kc_head=kc.stride(2),
+        stride_vc_page=vc.stride(0),
+        stride_vc_tok=vc.stride(1),
+        stride_vc_head=vc.stride(2),
+        ROPE_KV=True,
+        Q_SIZE=q_size,
+        KV_SIZE=kv_size,
+        HEAD_DIM=d,
+        PAGE_SIZE=page,
+        HAS_SWA=swa is not None,
+        WRITE_K_OUT=r.get("write_k_out", False),
+        ROPE_LAYOUT=layout,
+    )
+
+
+def gemm_a8w8_rope_kv(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    positions: torch.Tensor,
+    cos_sin: torch.Tensor,
+    q_size: int,
+    kv_size: int,
+    head_dim: int,
+    q_out: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    swa_slot_mapping: torch.Tensor | None = None,
+    write_k_out: bool = False,
+    y: torch.Tensor | None = None,
+    config: dict | None = None,
+    w_k_tail_negated: bool = False,
+) -> torch.Tensor:
+    """gfx1250 attention QKV front in one launch: qkv = gemm_a8w8(x, w, backend="gluon") as BF16
+    [M, q_size + 2 * kv_size], then NeoX RoPE on q and k from the rounded qkv tile, q -> q_out [M, q_size] (FP8
+    saturating, or BF16), k / k_scale and v / v_scale -> the paged [pages, page_size, kv_heads, head_dim] KV cache at
+    slot_mapping (negative slots skipped; swa_slot_mapping re-maps them for a sliding-window pool). write_k_out
+    also leaves the rotated k in qkv. Same values as gemm_a8w8 followed by the fused RoPE + KV-cache kernel.
+    Returns qkv."""
+    assert get_arch() in _GLUON_PTPC_ARCHS, "gemm_a8w8_rope_kv is the gfx1250 Gluon PTPC path"
+    return _gemm_a8w8_ptpc_gfx1250(
+        x,
+        w,
+        x_scale,
+        w_scale,
+        bias,
+        torch.bfloat16,
+        y,
+        config,
+        False,
+        w_k_tail_negated,
+        rope_kv=dict(
+            positions=positions,
+            cos_sin=cos_sin,
+            q_size=q_size,
+            kv_size=kv_size,
+            head_dim=head_dim,
+            q_out=q_out,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            slot_mapping=slot_mapping,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            swa_slot_mapping=swa_slot_mapping,
+            write_k_out=write_k_out,
+        ),
+    )
 
 
 def gemm_a8w8(

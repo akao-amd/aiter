@@ -176,6 +176,8 @@ def topk(
     renorm: bool = False,
     routed_scaling_factor: float = 1.0,
     pop_out=None,
+    weights_dtype=None,
+    ids_dtype=torch.int16,
 ):
     # if `pop_out` (a pre-zeroed [n_expts_tot] int32 tensor) is given,
     # _topk atomic-accumulates per-expert popularity into it. Default (None) unchanged.
@@ -197,8 +199,12 @@ def topk(
 
     renorm: renormalize weights to sum=1 per row before multiplying by
     routed_scaling_factor.
+    weights_dtype and ids_dtype select output storage. Gate values retain
+    the input dtype's rounding before a wider output store.
     """
     assert len(x.shape) == 2
+    assert weights_dtype in (None, x.dtype, torch.float32)
+    assert ids_dtype in (torch.int16, torch.int32)
     n_rows, n_cols = x.shape
 
     # BLOCK_M=1 for small n_rows keeps the grid wide enough to overlap with
@@ -228,8 +234,8 @@ def topk(
     dev = x.device
     # scratchpad tensors
     # NOTE: these are not returned
-    y_vals = torch.empty((n_rows, k), dtype=x.dtype, device=dev)
-    y_indx = torch.empty((n_rows, k), dtype=torch.int16, device=dev)
+    y_vals = torch.empty((n_rows, k), dtype=weights_dtype or x.dtype, device=dev)
+    y_indx = torch.empty((n_rows, k), dtype=ids_dtype, device=dev)
     # Triton's tl.topk fails to compile for k=1 (log_k=0 reduces the hypercube
     # to a 0-D tensor; the final reshape hits dtype.numel). Pad to ≥ 2 — the
     # kernel already masks N_EXPTS_ACT < N_EXPTS_ACT_PAD on store.

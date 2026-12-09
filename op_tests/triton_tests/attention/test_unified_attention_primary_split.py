@@ -276,3 +276,94 @@ def test_primary_split_edges_and_capture(monkeypatch, use_sinks):
         ref=load_attention_reference().ref_paged_attn,
     )
     assert result["status"] == "pass", result
+
+
+def _decode_case(seq_lens, out_dtype, output_scale, seed=0):
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    n = len(seq_lens)
+    cap = max(seq_lens)
+    pages_per_seq = (cap + 63) // 64
+    num_pages = n * pages_per_seq + 3
+    q = (torch.randn(n, 32, 64, device="cuda", generator=g) * 2).to(e4m3_dtype)
+    k = (torch.randn(num_pages, 64, 4, 64, device="cuda", generator=g) * 2).to(e4m3_dtype)
+    v = (torch.randn(num_pages, 64, 4, 64, device="cuda", generator=g) * 2).to(e4m3_dtype)
+    block_table = torch.randperm(num_pages, device="cuda", generator=g)[: n * pages_per_seq]
+    block_table = block_table.view(n, pages_per_seq).to(torch.int32)
+    out = torch.empty(n, 32, 64, dtype=out_dtype, device="cuda")
+    return dict(
+        q=q,
+        k=k,
+        v=v,
+        out=out,
+        cu_seqlens_q=torch.arange(n + 1, dtype=torch.int32, device="cuda"),
+        max_seqlen_q=1,
+        seqused_k=torch.tensor(seq_lens, dtype=torch.int32, device="cuda"),
+        max_seqlen_k=cap,
+        softmax_scale=0.125,
+        causal=True,
+        window_size=(-1, -1),
+        block_table=block_table,
+        softcap=0,
+        q_descale=torch.tensor([1.0], device="cuda"),
+        k_descale=torch.tensor([0.5], device="cuda"),
+        v_descale=torch.tensor([0.5], device="cuda"),
+        sinks=torch.randn(32, device="cuda", generator=g),
+        output_scale=output_scale,
+        backend="gluon",
+    )
+
+
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, e4m3_dtype])
+@pytest.mark.parametrize("primary", [True, False])
+def test_decode_2h_fused_reduce_matches_reduce_launch(monkeypatch, out_dtype, primary):
+    """AITER_UA_DECODE_2H_FUSED_REDUCE: the last-arriving segment's merge equals the gluon reduce launch, incl.
+    sequences with one active segment, FP8 output with output_scale, and graph replays (the arrival counters
+    re-arm themselves). The two merges' FP32 contraction may differ by one output rounding step on a few
+    elements (measured: 0-1.5e-5 of the outputs, one BF16 step); anything more is a bug."""
+    if not torch.cuda.is_available() or arch_info.get_arch() not in ("gfx1250",):
+        pytest.skip("gfx1250 decode_2h producer")
+    monkeypatch.setattr(ua, "_UA_PRIMARY_DECODE_SPLIT", primary)
+    seq_lens = [int(x) for x in torch.randint(1, 4096, (168,), generator=torch.Generator().manual_seed(3))]
+    seq_lens[:4] = [1, 63, 64, 65]  # one active segment / boundary cases
+    seq_lens[-5:] = [0] * 5  # graph padding: the fused merge writes zeros (the reduce launch writes NaN there)
+    scale = torch.tensor([0.02], device="cuda") if out_dtype == e4m3_dtype else None
+    case = _decode_case(seq_lens, out_dtype, scale)
+    case["out"].fill_(float("nan"))
+    reduces = []
+    real = ua._reduce_segments_gfx1250
+
+    def spy(*a, **kw):
+        reduces.append(a[4])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(ua, "_reduce_segments_gfx1250", spy)
+    monkeypatch.setattr(ua, "_UA_DECODE_2H_FUSED_REDUCE", False)
+    ref = ua.unified_attention(**case).clone()
+    assert len(reduces) == 1 and reduces[0] > 1, reduces  # the stock path: split producer + reduce launch
+    ref = ref[:-5]
+    monkeypatch.setattr(ua, "_UA_DECODE_2H_FUSED_REDUCE", True)
+    case["out"].fill_(float("nan"))
+    got = ua.unified_attention(**case).clone()
+    assert not got[-5:].float().any() and not got.float().isnan().any()
+    full = got
+    got = got[:-5]
+    assert len(reduces) == 1, reduces  # fused: no reduce launch
+
+    def same(a, b):
+        step = 2.0**-7 if out_dtype == torch.bfloat16 else 2.0**-3
+        diff = a.float() != b.float()
+        rel = (a.float() - b.float()).abs() / b.float().abs().clamp(min=1e-6)
+        return diff.float().mean().item() <= 1e-3 and bool((rel[diff] <= step * 1.01).all())
+
+    assert same(got, ref)
+    got = full
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        ua.unified_attention(**case)
+    for i in range(1000):  # the counters re-arm on every replay; a missed re-arm shows as a wrong output
+        if i % 100 == 0:
+            case["out"].fill_(float("nan"))
+        graph.replay()
+        if i % 100 == 99:
+            torch.cuda.synchronize()
+            assert torch.equal(case["out"].view(torch.uint8), got.view(torch.uint8)), i
