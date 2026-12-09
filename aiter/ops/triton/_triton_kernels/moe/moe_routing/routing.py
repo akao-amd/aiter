@@ -361,10 +361,17 @@ def _combined_routing_fused(
         )
 
 
-_combined_routing_decode_repr = make_kernel_repr(
+_decode_base_repr = make_kernel_repr(
     "_combined_routing_decode",
     ["N_EXPTS", "TOPK", "BLOCK_M", "BLOCK_TOKENS", "BLOCK_EXPERT_TILES", "BLOCK_MAP"],
 )
+
+
+def _combined_routing_decode_repr(specialization):
+    name = _decode_base_repr(specialization)
+    if not specialization.constants.get("READ_BITMATRIX", True):
+        name += "_PRESELECTED_TOP4_1"
+    return name
 
 
 @triton.jit(repr=_combined_routing_decode_repr)
@@ -392,6 +399,7 @@ def _combined_routing_decode(
     ExpertMap=None,
     GateValid=None,
     EP_EXPERTS: tl.constexpr = 0,
+    READ_BITMATRIX: tl.constexpr = True,
 ):
     """Sort top-k gates in stable token order without cross-program dependencies.
 
@@ -463,12 +471,21 @@ def _combined_routing_decode(
 
     if n_rows == 0:
         return
-    expert_bits = tl.load(
-        Bitmatrix + (global_id // 32) * stride_bn + tokens * stride_bm,
-        mask=tokens < n_tokens,
-        other=0,
-    )
-    belongs = ((expert_bits >> (global_id % 32)) & 1) != 0
+    if READ_BITMATRIX:
+        expert_bits = tl.load(
+            Bitmatrix + (global_id // 32) * stride_bn + tokens * stride_bm,
+            mask=tokens < n_tokens,
+            other=0,
+        )
+        belongs = ((expert_bits >> (global_id % 32)) & 1) != 0
+    else:
+        slots = tl.arange(0, TOPK)
+        selected = tl.load(
+            ExptIndx + tokens[:, None] * TOPK + slots[None, :],
+            mask=tokens[:, None] < n_tokens,
+            other=-1,
+        )
+        belongs = tl.sum((selected == global_id).to(tl.int32), axis=1) != 0
     # Each token selects an expert at most once; any top-k slot order works.
     gate_ids = tl.full((BLOCK_TOKENS,), 0, tl.int32)
     for slot in tl.static_range(TOPK):

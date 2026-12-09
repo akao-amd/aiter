@@ -201,9 +201,9 @@ def sort_tokens_decode(
         weights,
         expt_scal,
         expt_indx,
-        bitmatrix.data,
-        bitmatrix.data.stride(0),
-        bitmatrix.data.stride(1),
+        bitmatrix.data if bitmatrix is not None else expt_indx,
+        bitmatrix.data.stride(0) if bitmatrix is not None else 0,
+        bitmatrix.data.stride(1) if bitmatrix is not None else 0,
         n_tokens,
         hist,
         raw,
@@ -219,9 +219,41 @@ def sort_tokens_decode(
         ExpertMap=expert_map,
         GateValid=gate_valid,
         EP_EXPERTS=n_local if expert_map is not None else 0,
+        READ_BITMATRIX=bitmatrix is not None,
         **config,
     )
     return hist, gather, scatter, weights, raw, padded, block_map
+
+
+def routing_from_topk(topk_weights, topk_ids):
+    """Build E128 decode routing from already selected, ascending top-4 IDs.
+
+    Inputs are contiguous [M,4] gates and int32 IDs, with 17 <= M <= 256.
+    All IDs must be distinct within each row and in [0,128). Return the same
+    RoutingData and gather/scatter indices as routing(), without selecting again.
+    """
+    if (
+        topk_weights.ndim != 2
+        or not 17 <= topk_weights.shape[0] <= 256
+        or topk_weights.shape[1] != 4
+        or topk_ids.shape != topk_weights.shape
+        or topk_ids.dtype != torch.int32
+        or topk_weights.dtype not in (torch.bfloat16, torch.float32)
+        or not topk_weights.is_contiguous()
+        or not topk_ids.is_contiguous()
+        or topk_weights.device != topk_ids.device
+    ):
+        raise ValueError("routing_from_topk requires E128 decode gates and ascending int32 top-4 IDs")
+    decode_config = get_moe_dispatch("MOE-ROUTING-DECODE", get_arch(), "triton")["sort"]
+    hist, gather, scatter, weights, raw, padded, block_map = sort_tokens_decode(
+        topk_weights, topk_ids, None, 16, decode_config
+    )
+    return (
+        RoutingData(16, weights, hist, 128, 4, ExptData(hist, raw, padded, block_map),
+                    topk_ids=topk_ids),
+        gather,
+        scatter,
+    )
 
 
 def sort_tokens_fused(

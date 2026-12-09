@@ -39,6 +39,18 @@ _gemm_a8w8_ptpc_bandwidth_bound_repr = make_kernel_repr(
 _gemm_a8w8_ptpc_pipelined_repr = make_kernel_repr(
     "_gemm_a8w8_ptpc_gfx1250_pipelined_kernel", _REPR_KEYS + ["SLICED_K", "NUM_KSUB"]
 )
+
+
+def _with_rope_kv_suffix(base_repr):
+    def _repr(specialization):
+        name = base_repr(specialization)
+        return name + "_ROPE_KV" if specialization.constants.get("ROPE_KV", False) else name
+
+    return _repr
+
+
+_gemm_a8w8_ptpc_bandwidth_bound_repr = _with_rope_kv_suffix(_gemm_a8w8_ptpc_bandwidth_bound_repr)
+_gemm_a8w8_ptpc_pipelined_repr = _with_rope_kv_suffix(_gemm_a8w8_ptpc_pipelined_repr)
 _gemm_a8w8_ptpc_persistent_repr = make_kernel_repr(
     "_gemm_a8w8_ptpc_gfx1250_persistent_kernel",
     [
@@ -519,6 +531,91 @@ def _load_scales(
 
 
 @gluon.jit
+def _paged_kv_store(cache_ptr, slot, head, d, stride_page, stride_tok, stride_head, x, row_ok,
+                    PAGE_SIZE: gl.constexpr):
+    page = slot // PAGE_SIZE
+    in_page = slot % PAGE_SIZE
+    offs = (page * stride_page + in_page * stride_tok + head * stride_head)[:, None] + d.to(gl.int64)[None, :]
+    gl.store(cache_ptr + offs, x.to(cache_ptr.type.element_ty), mask=(row_ok & (slot >= 0))[:, None])
+
+
+@gluon.jit
+def _rope_kv_lds(c_buffer, c_ptr, pid_m, pid_n, M, pos_ptr, cos_sin_ptr, slot_ptr, swa_slot_ptr, q_out_ptr,
+                 key_cache_ptr, value_cache_ptr, k_scale_ptr, v_scale_ptr, stride_cs, stride_qo, stride_kc_page,
+                 stride_kc_tok, stride_kc_head, stride_vc_page, stride_vc_tok, stride_vc_head,
+                 BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, Q_SIZE: gl.constexpr, KV_SIZE: gl.constexpr,
+                 HEAD_DIM: gl.constexpr, PAGE_SIZE: gl.constexpr, HAS_SWA: gl.constexpr,
+                 WRITE_K_OUT: gl.constexpr, ROPE_LAYOUT: gl.constexpr):
+    """Attention QKV front on the LDS C tile (the rounded qkv values the separate RoPE + KV-cache kernel reads):
+    NeoX RoPE on q and k heads (cos/sin table rows [HEAD_DIM/2 cos, HEAD_DIM/2 sin] at pos[m]), q -> q_out
+    (FP8 outputs saturate), k / k_scale and v / v_scale -> the paged [pages, PAGE_SIZE, kv_heads, HEAD_DIM] KV cache
+    at slot[m] (negative slots skipped; HAS_SWA re-maps through swa_slot). WRITE_K_OUT puts the rotated k back into
+    the C tile before it is stored. A BLOCK_N tile holds whole heads of exactly one of q / k / v (wrapper-checked);
+    each thread reads both halves of a head at the same (row, d), so the in-place k write needs no extra barrier."""
+    HALF: gl.constexpr = HEAD_DIM // 2
+    rows = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, ROPE_LAYOUT))
+    d = gl.arange(0, HALF, layout=gl.SliceLayout(0, ROPE_LAYOUT))
+    row_ok = rows < M
+    rows64 = rows.to(gl.int64)
+    n0 = pid_n * BLOCK_N
+    if n0 < Q_SIZE + KV_SIZE:
+        pos = gl.load(pos_ptr + rows, mask=row_ok, other=0).to(gl.int64)
+        cs = cos_sin_ptr + pos[:, None] * stride_cs + d[None, :]
+        cmask = row_ok[:, None]
+        cos = gl.load(cs, mask=cmask, other=0.0)
+        sin = gl.load(cs + HALF, mask=cmask, other=0.0)
+        if n0 < Q_SIZE:
+            QT: gl.constexpr = q_out_ptr.type.element_ty
+            for h in gl.static_range(BLOCK_N // HEAD_DIM):
+                x1 = c_buffer.slice(h * HEAD_DIM, HALF, 1).load(ROPE_LAYOUT).to(gl.float32)
+                x2 = c_buffer.slice(h * HEAD_DIM + HALF, HALF, 1).load(ROPE_LAYOUT).to(gl.float32)
+                o1 = x1 * cos + -x2 * sin
+                o2 = x2 * cos + x1 * sin
+                if QT == gl.float8e4nv:
+                    o1 = gl.minimum(gl.maximum(o1, -448.0), 448.0)
+                    o2 = gl.minimum(gl.maximum(o2, -448.0), 448.0)
+                elif QT == gl.float8e4b8:
+                    o1 = gl.minimum(gl.maximum(o1, -240.0), 240.0)
+                    o2 = gl.minimum(gl.maximum(o2, -240.0), 240.0)
+                q1 = q_out_ptr + rows64[:, None] * stride_qo + (n0 + h * HEAD_DIM + d)[None, :]
+                gl.store(q1, o1.to(QT), mask=cmask)
+                gl.store(q1 + HALF, o2.to(QT), mask=cmask)
+        else:
+            slot = gl.load(slot_ptr + rows, mask=row_ok, other=-1).to(gl.int64)
+            if HAS_SWA:
+                slot = gl.load(swa_slot_ptr + slot, mask=row_ok & (slot >= 0), other=-1).to(gl.int64)
+            inv = 1 / gl.load(k_scale_ptr)
+            for h in gl.static_range(BLOCK_N // HEAD_DIM):
+                s1 = c_buffer.slice(h * HEAD_DIM, HALF, 1)
+                s2 = c_buffer.slice(h * HEAD_DIM + HALF, HALF, 1)
+                x1 = s1.load(ROPE_LAYOUT).to(gl.float32)
+                x2 = s2.load(ROPE_LAYOUT).to(gl.float32)
+                o1 = x1 * cos + -x2 * sin
+                o2 = x2 * cos + x1 * sin
+                if WRITE_K_OUT:
+                    s1.store(o1.to(c_ptr.type.element_ty))
+                    s2.store(o2.to(c_ptr.type.element_ty))
+                head = (n0 - Q_SIZE) // HEAD_DIM + h
+                _paged_kv_store(key_cache_ptr, slot, head, d, stride_kc_page, stride_kc_tok, stride_kc_head,
+                                o1 * inv, row_ok, PAGE_SIZE)
+                _paged_kv_store(key_cache_ptr, slot, head, d + HALF, stride_kc_page, stride_kc_tok,
+                                stride_kc_head, o2 * inv, row_ok, PAGE_SIZE)
+    else:
+        slot = gl.load(slot_ptr + rows, mask=row_ok, other=-1).to(gl.int64)
+        if HAS_SWA:
+            slot = gl.load(swa_slot_ptr + slot, mask=row_ok & (slot >= 0), other=-1).to(gl.int64)
+        inv = 1 / gl.load(v_scale_ptr)
+        for h in gl.static_range(BLOCK_N // HEAD_DIM):
+            x1 = c_buffer.slice(h * HEAD_DIM, HALF, 1).load(ROPE_LAYOUT).to(gl.float32)
+            x2 = c_buffer.slice(h * HEAD_DIM + HALF, HALF, 1).load(ROPE_LAYOUT).to(gl.float32)
+            head = (n0 - Q_SIZE - KV_SIZE) // HEAD_DIM + h
+            _paged_kv_store(value_cache_ptr, slot, head, d, stride_vc_page, stride_vc_tok, stride_vc_head,
+                            x1 * inv, row_ok, PAGE_SIZE)
+            _paged_kv_store(value_cache_ptr, slot, head, d + HALF, stride_vc_page, stride_vc_tok,
+                            stride_vc_head, x2 * inv, row_ok, PAGE_SIZE)
+
+
+@gluon.jit
 def _scale_and_store(
     c_buffer,
     accumulator,
@@ -541,6 +638,32 @@ def _scale_and_store(
     STORE_LAYOUT: gl.constexpr,
     STAGE_LAYOUT: gl.constexpr,
     ADD_BIAS: gl.constexpr,
+    # ROPE_KV epilogue operands (attention QKV front; unused unless ROPE_KV)
+    pos_ptr=None,
+    cos_sin_ptr=None,
+    slot_ptr=None,
+    swa_slot_ptr=None,
+    q_out_ptr=None,
+    key_cache_ptr=None,
+    value_cache_ptr=None,
+    k_scale_ptr=None,
+    v_scale_ptr=None,
+    stride_cs=0,
+    stride_qo=0,
+    stride_kc_page=0,
+    stride_kc_tok=0,
+    stride_kc_head=0,
+    stride_vc_page=0,
+    stride_vc_tok=0,
+    stride_vc_head=0,
+    ROPE_KV: gl.constexpr = False,
+    Q_SIZE: gl.constexpr = 0,
+    KV_SIZE: gl.constexpr = 0,
+    HEAD_DIM: gl.constexpr = 64,
+    PAGE_SIZE: gl.constexpr = 64,
+    HAS_SWA: gl.constexpr = False,
+    WRITE_K_OUT: gl.constexpr = False,
+    ROPE_LAYOUT: gl.constexpr = None,
 ):
     """Apply the scales and the bias to the fp32 tile and store it, clamped to (M, N).
 
@@ -555,9 +678,19 @@ def _scale_and_store(
         c_tile = c_tile + bias
     c_tile = c_tile.to(c_ptr.type.element_ty)
 
+    if ROPE_KV:
+        gl.static_assert(REGISTER_STORE == 0, "ROPE_KV works on the LDS C tile (REGISTER_STORE 0)")
+        gl.static_assert(NUM_CTAS == 1, "ROPE_KV takes single-CTA tiles")
     if REGISTER_STORE == 0:
         c_buffer.store(c_tile)
         gl.barrier()
+        if ROPE_KV:
+            _rope_kv_lds(c_buffer, c_ptr, pid_m, pid_n, M, pos_ptr, cos_sin_ptr, slot_ptr, swa_slot_ptr,
+                         q_out_ptr, key_cache_ptr, value_cache_ptr, k_scale_ptr, v_scale_ptr, stride_cs,
+                         stride_qo, stride_kc_page, stride_kc_tok, stride_kc_head, stride_vc_page, stride_vc_tok,
+                         stride_vc_head, BLOCK_M, BLOCK_N, Q_SIZE, KV_SIZE, HEAD_DIM, PAGE_SIZE, HAS_SWA,
+                         WRITE_K_OUT, ROPE_LAYOUT)
+            gl.barrier()
         if NUM_CTAS > 1:
             gl.amd.gfx1250.cluster.arrive()
             gl.amd.gfx1250.cluster.wait()
@@ -652,6 +785,32 @@ def _gemm_a8w8_ptpc_bandwidth_bound_kernel(
     NEG_WORDS: gl.constexpr = 4,
     NEG_SHARED_LAYOUT: gl.constexpr = None,
     NEG_LAYOUT: gl.constexpr = None,
+    # ROPE_KV epilogue operands (attention QKV front; unused unless ROPE_KV)
+    pos_ptr=None,
+    cos_sin_ptr=None,
+    slot_ptr=None,
+    swa_slot_ptr=None,
+    q_out_ptr=None,
+    key_cache_ptr=None,
+    value_cache_ptr=None,
+    k_scale_ptr=None,
+    v_scale_ptr=None,
+    stride_cs=0,
+    stride_qo=0,
+    stride_kc_page=0,
+    stride_kc_tok=0,
+    stride_kc_head=0,
+    stride_vc_page=0,
+    stride_vc_tok=0,
+    stride_vc_head=0,
+    ROPE_KV: gl.constexpr = False,
+    Q_SIZE: gl.constexpr = 0,
+    KV_SIZE: gl.constexpr = 0,
+    HEAD_DIM: gl.constexpr = 64,
+    PAGE_SIZE: gl.constexpr = 64,
+    HAS_SWA: gl.constexpr = False,
+    WRITE_K_OUT: gl.constexpr = False,
+    ROPE_LAYOUT: gl.constexpr = None,
 ):
     """C = (A x B^T) * a_scale[:, None] * b_scale[None, :] with A [M, K] and B [N, K] in FP8.
 
@@ -843,6 +1002,31 @@ def _gemm_a8w8_ptpc_bandwidth_bound_kernel(
         STORE_LAYOUT,
         STAGE_LAYOUT,
         ADD_BIAS,
+        pos_ptr,
+        cos_sin_ptr,
+        slot_ptr,
+        swa_slot_ptr,
+        q_out_ptr,
+        key_cache_ptr,
+        value_cache_ptr,
+        k_scale_ptr,
+        v_scale_ptr,
+        stride_cs,
+        stride_qo,
+        stride_kc_page,
+        stride_kc_tok,
+        stride_kc_head,
+        stride_vc_page,
+        stride_vc_tok,
+        stride_vc_head,
+        ROPE_KV,
+        Q_SIZE,
+        KV_SIZE,
+        HEAD_DIM,
+        PAGE_SIZE,
+        HAS_SWA,
+        WRITE_K_OUT,
+        ROPE_LAYOUT,
     )
 
 
@@ -1049,6 +1233,32 @@ def _gemm_a8w8_ptpc_pipelined_kernel(
     TAIL_SPLIT_M: gl.constexpr = 1,
     TAIL_SPLIT_N: gl.constexpr = 1,
     NUM_FULL=0,
+    # ROPE_KV epilogue operands (attention QKV front; unused unless ROPE_KV)
+    pos_ptr=None,
+    cos_sin_ptr=None,
+    slot_ptr=None,
+    swa_slot_ptr=None,
+    q_out_ptr=None,
+    key_cache_ptr=None,
+    value_cache_ptr=None,
+    k_scale_ptr=None,
+    v_scale_ptr=None,
+    stride_cs=0,
+    stride_qo=0,
+    stride_kc_page=0,
+    stride_kc_tok=0,
+    stride_kc_head=0,
+    stride_vc_page=0,
+    stride_vc_tok=0,
+    stride_vc_head=0,
+    ROPE_KV: gl.constexpr = False,
+    Q_SIZE: gl.constexpr = 0,
+    KV_SIZE: gl.constexpr = 0,
+    HEAD_DIM: gl.constexpr = 64,
+    PAGE_SIZE: gl.constexpr = 64,
+    HAS_SWA: gl.constexpr = False,
+    WRITE_K_OUT: gl.constexpr = False,
+    ROPE_LAYOUT: gl.constexpr = None,
 ):
     """Same result as the bandwidth_bound kernel; stage i + 1 is read from LDS during the WMMA of stage i.
 
@@ -1327,6 +1537,31 @@ def _gemm_a8w8_ptpc_pipelined_kernel(
         STORE_LAYOUT,
         STAGE_LAYOUT,
         ADD_BIAS,
+        pos_ptr,
+        cos_sin_ptr,
+        slot_ptr,
+        swa_slot_ptr,
+        q_out_ptr,
+        key_cache_ptr,
+        value_cache_ptr,
+        k_scale_ptr,
+        v_scale_ptr,
+        stride_cs,
+        stride_qo,
+        stride_kc_page,
+        stride_kc_tok,
+        stride_kc_head,
+        stride_vc_page,
+        stride_vc_tok,
+        stride_vc_head,
+        ROPE_KV,
+        Q_SIZE,
+        KV_SIZE,
+        HEAD_DIM,
+        PAGE_SIZE,
+        HAS_SWA,
+        WRITE_K_OUT,
+        ROPE_LAYOUT,
     )
 
 
