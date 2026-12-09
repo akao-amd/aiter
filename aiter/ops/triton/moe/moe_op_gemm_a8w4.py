@@ -2,6 +2,7 @@
 # original code https://github.com/triton-lang/triton/blob/main/python/triton_kernels/triton_kernels/matmul_ogs.py
 
 import itertools
+import os
 
 import torch
 import triton
@@ -32,6 +33,46 @@ from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.device_info import get_num_sms, get_num_xcds
 from aiter.ops.triton.utils.gemm_config_utils import pick_gemm_num_stages
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
+
+_32K_MOE_UP_ROW_TILES = os.environ.get("AITER_32K_MOE_UP_ROW_TILES", "0") == "1"
+_GPT_OSS_SPARSE_FC1_WMMA = os.environ.get("AITER_GPT_OSS_SPARSE_FC1_WMMA", "0") == "1"
+_GPT_OSS_SPARSE_FC1_EPILOGUE = (
+    os.environ.get("AITER_GPT_OSS_SPARSE_FC1_EPILOGUE", "0") == "1"
+)
+
+_GPT_OSS_FC1_EPILOGUE_ROW8 = (
+    os.environ.get("AITER_GPT_OSS_FC1_EPILOGUE_ROW8", "0") == "1"
+)
+
+
+def _parse_moe_general(value):
+    """AITER_GPT_OSS_MOE_GENERAL: "", "0", "fc1", "fc2", "fc1,fc2" or "1"/"all"."""
+    parts = {p.strip() for p in value.split(",") if p.strip()}
+    if parts & {"1", "all"}:
+        return True, True
+    unknown = parts - {"0", "fc1", "fc2"}
+    if unknown:
+        raise ValueError(f"AITER_GPT_OSS_MOE_GENERAL: unknown parts {sorted(unknown)}")
+    return "fc1" in parts, "fc2" in parts
+
+
+# Opt-in widening of the gpt-oss c168 MoE features (paired+sparse FC1 rows with
+# the zero FC1 N tile; FC2 zero weight K) to the other decode points: TP2 at
+# other batch sizes (tp2-128k: graph bs48 -> M192) and TP1 (intermediate 2880:
+# FC1 N5888 = 2 x 2944 with 5760 live, FC2 K2944 with 2880 live). Default off:
+# with it off every guard below is the c168-only one.
+_MOE_GENERAL_FC1, _MOE_GENERAL_FC2 = _parse_moe_general(
+    os.environ.get("AITER_GPT_OSS_MOE_GENERAL", "")
+)
+# (N, K) -> live N of the gate/up-interleaved FC1 (zero rows after it).
+_MOE_GENERAL_FC1_SHAPES = {(3072, 2944): 2880, (5888, 2944): 5760}
+# (N, K) -> live K of FC2 (zero packed weight columns after it).
+_MOE_GENERAL_FC2_SHAPES = {(2880, 1536): 1440, (2880, 2944): 2880}
+# Decode-sized routed row counts only (graph bs <= 168 at top-4).
+_MOE_GENERAL_MAX_M = 672
+
+# Bound declared-zero FC1 columns in the primary sparse decode descriptors.
+_FC1_WEIGHT_N_BOUND = os.environ.get("AITER_GPT_OSS_FC1_WEIGHT_N_BOUND", "0") == "1"
 
 
 def can_overflow_int32(tensor: torch.Tensor):
@@ -333,6 +374,10 @@ def get_kernel_config_gluon(m, n, k, routing_data, out_mx_quant=False):
         "num_ctas": num_ctas,
         "ctas_per_cga": ctas_per_cga,
     }
+    if "up_row_tiles" in cfg:
+        ret["up_row_tiles"] = cfg["up_row_tiles"]
+    if "weight_k_tiles" in cfg:
+        ret["weight_k_tiles"] = cfg["weight_k_tiles"]
     return ret
 
 
@@ -388,11 +433,25 @@ def moe_gemm_a8w4(
     # whoever owns the staging window sums them once every rank has delivered.
     # Mutually exclusive with y_out, which names a reduced output.
     ep_scatter: EpCombineScatter | None = None,
+    # Caller declaration: weights and bias at N >= zero_padded_N are zero.
+    # Requires finite activations/scales and positive static quant scales.
+    # This keeps the physical output width; it does not act as unpadded_N.
+    zero_padded_N: int | None = None,
+    # Caller declaration: weights at K >= zero_padded_K are zero.
+    # Retains matrix K and scale storage; inputs and scales must be finite.
+    zero_padded_K: int | None = None,
 ):
     """
     Y[:, :] = 0.
     for e in num_experts:
         Y[idxs_y_m(e), :] += matmul(X[idxs_x_m(e), :], W[e, :, :])
+
+    ``zero_padded_N`` declares zero trailing weights and bias. The narrow
+    gfx1250 FC1 shortcut requires finite inputs/scales and positive static
+    quant scales. It retains the physical output width.
+    ``zero_padded_K`` declares zero trailing weight columns. The narrow
+    gfx1250 FC2 shortcut retains matrix K and scale storage. Inputs and
+    scales must be finite. Other shapes use the full weight descriptor.
     """
     if backend is None:
         backend = "gluon" if get_arch() in ("gfx1250", "gfx1250-strict") else "triton"
@@ -470,6 +529,46 @@ def moe_gemm_a8w4(
         reduction_n_matmul = 1
         apply_swiglu_reduction = False
         reduction_n_reduction = 1
+    # Pair BM16 routing blocks only for the measured c168 TP2 up projection
+    # (plus, with AITER_GPT_OSS_MOE_GENERAL fc1, the other gpt-oss decode FC1s).
+    row_tile_factor = 1
+    paired_shape = (M == 672 and N == 3072 and K == 2944) or (
+        _MOE_GENERAL_FC1
+        and 0 < M <= _MOE_GENERAL_MAX_M
+        and (N, K) in _MOE_GENERAL_FC1_SHAPES
+    )
+    if (
+        _32K_MOE_UP_ROW_TILES
+        and use_gluon
+        and block_m == 16
+        and config["persistent_iters"] <= 1
+        and paired_shape
+        and apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["num_ctas"] == 1
+        and config["split_k"] == 1
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and ep_scatter is None
+        and gate_valid is None
+        and not x_has_mx
+        and gather_indx is None
+        and x_static_scale is not None
+        and quant_static_scale is not None
+        and "up_row_tiles" in config
+    ):
+        up_tiles = config["up_row_tiles"]
+        row_tile_factor = up_tiles["factor"]
+        config = dict(config)
+        config.update(
+            block_n=up_tiles["block_n"],
+            block_k=up_tiles["block_k"],
+            num_buffers=min(
+                up_tiles["num_buffers"], triton.cdiv(K, up_tiles["block_k"])
+            ),
+        )
     # allocate output memory. With out_mx_quant=True, the kernel writes fp8 e4m3
     # into y; otherwise the requested out_dtype (bf16).
     if out_mx_quant:
@@ -563,9 +662,131 @@ def moe_gemm_a8w4(
     expt_hist_sum = None if expt_data is None else expt_data.token_offs_pad[-1]
     expt_token_offs_raw = None if expt_data is None else expt_data.token_offs_raw
     expt_block_pid_map = None if expt_data is None else expt_data.block_pid_map
+    zero_pad_n = (
+        use_gluon
+        and block_m == 16
+        and config["persistent_iters"] <= 1
+        and (
+            (zero_padded_N == 2880 and N == 3072)
+            or (
+                # The omitted last BN tile must be wholly zero rows.
+                _MOE_GENERAL_FC1
+                and zero_padded_N is not None
+                and _MOE_GENERAL_FC1_SHAPES.get((N, K)) == zero_padded_N
+                and N % config["block_n"] == 0
+                and N - zero_padded_N >= config["block_n"]
+            )
+        )
+        and K == 2944
+        and row_tile_factor == 2
+        and config["block_n"] == 128
+        and config["num_warps"] == 4
+        and gammas is None
+        and scatter_indx is None
+        and y_ptr.dtype == torch.float8_e4m3fn
+        and stride_y_n == 1
+        and stride_y_m == N // 2
+    )
+    # Use the caller's declared zero N extent; preserve the physical output.
+    weight_n_limit = (
+        zero_padded_N
+        if (
+            _FC1_WEIGHT_N_BOUND
+            and zero_pad_n
+            and get_arch() == "gfx1250"
+            and (M, N, K) == (672, 3072, 2944)
+            and type(zero_padded_N) is int
+            and zero_padded_N == 2880
+            and apply_swiglu_matmul
+            and routing_data.n_expts_tot == 128
+            and routing_data.n_expts_act == 4
+            and config["num_ctas"] == 1
+            and config["xcd_swizzle"] == 1
+            and config["persistent_iters"] == 1
+            and config["split_k"] == 1
+            and config["block_m"] == 16
+            and config["block_n"] == 128
+            and config["block_k"] == 128
+            and config["num_buffers"] == 3
+            and config["num_warps"] == 4
+            and row_tile_factor == 2
+            and _GPT_OSS_SPARSE_FC1_WMMA
+            and _GPT_OSS_SPARSE_FC1_EPILOGUE
+            and preshuffled
+            and swizzle_mx_scale == "GFX1250_SCALE"
+            and not out_mx_quant
+            and not x_has_mx
+            and x.dtype == torch.float8_e4m3fn
+            and out_dtype == torch.float8_e4m3fn
+            and gather_indx is None
+            and ep_scatter is None
+            and gate_valid is None
+            and x_static_scale is not None
+            and quant_static_scale is not None
+        )
+        else 0
+    )
+    # The last compute CTA fills the omitted tile's zero FP8 output.
+    # Keep N and the output allocation at their physical padded widths.
     # pid grid
+    weight_k_limit = 0
+    fc2_general = (
+        _MOE_GENERAL_FC2
+        and use_gluon
+        and block_m == 16
+        and 0 < M <= _MOE_GENERAL_MAX_M
+        and (N, K) in _MOE_GENERAL_FC2_SHAPES
+        and not apply_swiglu_matmul
+    )
+    if fc2_general and "weight_k_tiles" in config:
+        # TP1 FC2 K2944 is not a multiple of BK256 (CLAMP_BOUNDS, which the
+        # weight-K kernel excludes): take the configured BK128 tiles instead.
+        config = dict(config)
+        config.update(
+            block_k=config["weight_k_tiles"]["block_k"],
+            num_buffers=min(
+                config["weight_k_tiles"]["num_buffers"],
+                triton.cdiv(K, config["weight_k_tiles"]["block_k"]),
+            ),
+        )
+    if (
+        (
+            (zero_padded_K == 1440 and M == 672 and N == 2880 and K == 1536)
+            or (
+                fc2_general
+                and zero_padded_K is not None
+                and _MOE_GENERAL_FC2_SHAPES[(N, K)] == zero_padded_K
+            )
+        )
+        and use_gluon
+        and get_arch() == "gfx1250"
+        and block_m == 16
+        and not apply_swiglu_matmul
+        and routing_data.n_expts_tot == 128
+        and routing_data.n_expts_act == 4
+        and config["num_ctas"] == 1
+        and config["persistent_iters"] == 1
+        and config["split_k"] == 1
+        and (config["block_k"] == 256 or (fc2_general and config["block_k"] == 128))
+        and K % config["block_k"] == 0
+        and config["block_n"] == 256
+        and config["num_buffers"] == 2
+        and config["num_warps"] == 4
+        and preshuffled
+        and swizzle_mx_scale == "GFX1250_SCALE"
+        and not out_mx_quant
+        and not x_has_mx
+        and x.dtype == torch.float8_e4m3fn
+        and out_dtype == torch.bfloat16
+        and gather_indx is None
+        and ep_scatter is None
+        and gate_valid is None
+        and x_static_scale is not None
+        and quant_static_scale is None
+    ):
+        weight_k_limit = zero_padded_K
     grid_m = routing_data.n_blocks(M, config["block_m"])
-    grid_n = triton.cdiv(N, config["block_n"])
+    grid_n = triton.cdiv(N, config["block_n"]) - int(zero_pad_n)
     if use_gluon and config["persistent_iters"] > 1:
         num_blocks_n = grid_n
         grid_n = triton.cdiv(num_blocks_n, config["persistent_iters"])
@@ -669,7 +890,7 @@ def moe_gemm_a8w4(
             reduction_n_matmul,
             swiglu_add_residual,
             routing_data.n_expts_act,
-            config["block_m"],
+            config["block_m"] * row_tile_factor,
             config["block_n"],
             config["block_k"],
             XCD_SWIZZLE=config["xcd_swizzle"],
@@ -688,6 +909,65 @@ def moe_gemm_a8w4(
             DstRow=dst_row,
             EP_SCATTER=fused_ep_scatter,
             Y_ROWS=(ep_scatter.out.shape[0] if fused_ep_scatter else 0),
+            ROW_TILE_FACTOR=row_tile_factor,
+            SPARSE_ROW_WMMA=(
+                _GPT_OSS_SPARSE_FC1_WMMA
+                and row_tile_factor == 2
+                and config["num_warps"] == 4
+            ),
+            SPARSE_ROW_EPILOGUE=(
+                _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and row_tile_factor == 2
+                and config["num_warps"] == 4
+                and gammas is None
+            ),
+            PACKED_EPILOGUE_STORE=(
+                _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and row_tile_factor == 2
+                and config["num_warps"] == 4
+                and gammas is None
+                and y_ptr.dtype == torch.float8_e4m3fn
+                and stride_y_n == 1
+                and stride_y_m % 4 == 0
+                and N % 8 == 0
+            ),
+            ZERO_PAD_N=zero_pad_n,
+            WEIGHT_K_LIMIT=weight_k_limit,
+            WEIGHT_N_LIMIT=weight_n_limit,
+            FC1_EPILOGUE_ROW8=(
+                _GPT_OSS_FC1_EPILOGUE_ROW8
+                and get_arch() == "gfx1250"
+                and zero_pad_n
+                and M == 672
+                and N == 3072
+                and K == 2944
+                and apply_swiglu_matmul
+                and routing_data.n_expts_tot == 128
+                and routing_data.n_expts_act == 4
+                and config["num_ctas"] == 1
+                and config["xcd_swizzle"] == 1
+                and config["persistent_iters"] == 1
+                and config["split_k"] == 1
+                and config["block_m"] == 16
+                and row_tile_factor == 2
+                and config["block_n"] == 128
+                and config["block_k"] == 128
+                and config["num_buffers"] == 3
+                and config["num_warps"] == 4
+                and _GPT_OSS_SPARSE_FC1_WMMA
+                and _GPT_OSS_SPARSE_FC1_EPILOGUE
+                and preshuffled
+                and swizzle_mx_scale == "GFX1250_SCALE"
+                and not out_mx_quant
+                and not x_has_mx
+                and x.dtype == torch.float8_e4m3fn
+                and out_dtype == torch.float8_e4m3fn
+                and gather_indx is None
+                and ep_scatter is None
+                and gate_valid is None
+                and x_static_scale is not None
+                and quant_static_scale is not None
+            ),
         )
     elif use_gluon:
         layouts = get_moe_a8w4_layouts(

@@ -1192,6 +1192,14 @@ __global__ void __launch_bounds__(1024, 1) dcp_merge_ll_gfx1250(
  *     the grid. They spread the remote stores over more CUs and also re-arm.
  *     Senders and receivers count rounds apart (tx and rx counters).
  * LamportArRms::run picks the mode and PACKS.
+ *
+ * Rows whose packs are not whole waves (hidden % 256 != 0 for 2-byte T, e.g.
+ * gpt-oss 2880 = 360 packs) run padded: the protocol (inbox slots, round
+ * counters, threads, the wave groups of the row sum) sees rows of row_packs =
+ * the real packs rounded up to 32, and the padding packs take part in it as
+ * zeros (sent, polled and re-armed like any other, so every group of 32 packs
+ * stays whole); only global memory is indexed by the real row. A row whose
+ * packs are whole waves runs exactly as before.
  */
 constexpr int kLamportBuffers       = 3;
 constexpr int kLamportWave          = 32;   // = gfx1250 warpSize
@@ -1492,7 +1500,10 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     for(int g = 1; g < ngpus; ++g)
         own = g == rank ? static_cast<char*>(all[g]) : own;
 
-    const int row_packs        = hidden / pack_size;
+    // real packs of a row in memory; row_packs (protocol) rounds them up to waves
+    const int real_row_packs   = hidden / pack_size;
+    const int row_packs        = (real_row_packs + kLamportWave - 1) / kLamportWave * kLamportWave;
+    const bool padded          = row_packs != real_row_packs;
     uint32_t* const rx_counter = round_counter + slot / kLamportWave;
     const lamport_u32x4 sentinel{0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
 
@@ -1510,7 +1521,16 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
             const int wave       = __builtin_amdgcn_readfirstlane(p / kLamportWave);
             const uint32_t round = round_counter[wave];
             pack v;
-            v.data = reinterpret_cast<const P*>(input)[p];
+            if(!padded)
+                v.data = reinterpret_cast<const P*>(input)[p];
+            else
+            {
+                const int r = p / row_packs;
+                const int c = p - r * row_packs;
+                v.i         = lamport_u32x4{0u, 0u, 0u, 0u};
+                if(c < real_row_packs)
+                    v.data = reinterpret_cast<const P*>(input)[r * real_row_packs + c];
+            }
 #pragma unroll
             for(int j = 0; j < 4; ++j)
                 v.i[j] = lamportCanonicalize(v.i[j]);
@@ -1536,12 +1556,17 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     const int block = row_packs / PACKS; // = blockDim.x, without a kernel argument load
     const int row   = SPLIT ? (int)blockIdx.x - senders : (int)blockIdx.x;
     const int tid0  = row * row_packs + threadIdx.x;
-    int tid[PACKS];
+    int tid[PACKS];  // protocol pack (padded row)
+    int ridx[PACKS]; // pack in memory (real row)
+    bool valid[PACKS];
     uint32_t round[PACKS];
 #pragma unroll
     for(int k = 0; k < PACKS; ++k)
     {
-        tid[k] = tid0 + k * block;
+        tid[k]         = tid0 + k * block;
+        const int col  = (int)threadIdx.x + k * block;
+        valid[k]       = col < real_row_packs;
+        ridx[k]        = row * real_row_packs + col;
         // blocks are whole waves, so this is uniform over the wave
         const int wave = __builtin_amdgcn_readfirstlane(tid[k] / kLamportWave);
         round[k]       = SPLIT ? rx_counter[wave] : round_counter[wave];
@@ -1551,7 +1576,9 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 #pragma unroll
     for(int k = 0; k < PACKS; ++k)
     {
-        local[k].data = reinterpret_cast<const P*>(input)[tid[k]];
+        local[k].i = lamport_u32x4{0u, 0u, 0u, 0u};
+        if(valid[k])
+            local[k].data = reinterpret_cast<const P*>(input)[ridx[k]];
 #pragma unroll
         for(int j = 0; j < 4; ++j)
             local[k].i[j] = lamportCanonicalize(local[k].i[j]);
@@ -1576,8 +1603,16 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
 #pragma unroll
     for(int k = 0; k < PACKS; ++k)
     {
-        res[k] = reinterpret_cast<const P*>(residual_inp)[tid[k]];
-        w[k]   = reinterpret_cast<const P*>(weight)[tid[k] - row * row_packs];
+        pack zr, zw;
+        zr.i = lamport_u32x4{0u, 0u, 0u, 0u};
+        zw.i = zr.i;
+        if(valid[k])
+        {
+            zr.data = reinterpret_cast<const P*>(residual_inp)[ridx[k]];
+            zw.data = reinterpret_cast<const P*>(weight)[ridx[k] - row * real_row_packs];
+        }
+        res[k] = zr.data;
+        w[k]   = zw.data;
     }
 
     // the peers only, rank + 1 .. rank + ngpus - 1: the slot offsets are
@@ -1641,7 +1676,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
             sum[j]  = downcast_s<T>(x[k][j]);
             square_sum[k] += x[k][j] * x[k][j];
         }
-        reinterpret_cast<P*>(residual_out)[tid[k]] = sum;
+        if(valid[k])
+            reinterpret_cast<P*>(residual_out)[ridx[k]] = sum;
     }
 
     // FP8: the row amax, merged by an LDS atomic max after the sum barrier
@@ -1669,7 +1705,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
     {
 #pragma unroll
         for(int k = 0; k < PACKS; ++k)
-            reinterpret_cast<P*>(output)[tid[k]] = o[k];
+            if(valid[k])
+                reinterpret_cast<P*>(output)[ridx[k]] = o[k];
     }
     else if constexpr(QUANT_KIND == LamportRmsQuant::kMxfp8)
     {
@@ -1696,9 +1733,12 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
                 q = __builtin_amdgcn_cvt_scalef32_pk8_fp8_bf16(o[k], scale);
             else
                 q = __builtin_amdgcn_cvt_scalef32_pk8_fp8_f16(o[k], scale);
-            reinterpret_cast<u32x2*>(output)[tid[k]] = q;
-            if(tid[k] % 4 == 0)
-                reinterpret_cast<uint8_t*>(scale_out)[tid[k] / 4] =
+            // padded rows: the host keeps real_row_packs % 4 == 0, so a group
+            // of 4 lanes is all real or all padding
+            if(valid[k])
+                reinterpret_cast<u32x2*>(output)[ridx[k]] = q;
+            if(valid[k] && ridx[k] % 4 == 0)
+                reinterpret_cast<uint8_t*>(scale_out)[ridx[k] / 4] =
                     __builtin_bit_cast(uint32_t, scale) >> 23;
 #else
             __builtin_trap(); // the Lamport kernels run on gfx1250 only
@@ -1724,8 +1764,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
                 amax = fmaxf(amax, fabsf(upcast_s(o[k][j])));
             const uint32_t b = __builtin_bit_cast(uint32_t, amax);
             a                = a > b ? a : b;
-            if(bf16_output != nullptr)
-                reinterpret_cast<P*>(bf16_output)[tid[k]] = o[k];
+            if(bf16_output != nullptr && valid[k])
+                reinterpret_cast<P*>(bf16_output)[ridx[k]] = o[k];
         }
         a = lamport_wave_max_bits(a);
         if(threadIdx.x % kLamportWave == 0)
@@ -1750,7 +1790,8 @@ __global__ void __launch_bounds__(MAX_THREADS, 1) lamport_ar_rmsnorm_gfx1250(
                 reinterpret_cast<uint16_t*>(&q)[j / 2] =
                     __builtin_amdgcn_cvt_pk_fp8_f32(qa, qb, 0, false);
             }
-            reinterpret_cast<opus::vector_t<OutT, pack_size>*>(output)[tid[k]] = q;
+            if(valid[k])
+                reinterpret_cast<opus::vector_t<OutT, pack_size>*>(output)[ridx[k]] = q;
         }
         if(threadIdx.x == 0)
             scale_out[row] = scale;
@@ -2494,13 +2535,21 @@ struct LamportArRms
              bool gemma_norm)
     {
         constexpr int pack_size = 16 / sizeof(T);
-        if(hidden <= 0 || hidden % (pack_size * kLamportWave) != 0 ||
-           hidden / pack_size > kLamportRowMaxThreads)
+        // rows of whole 16B packs; a row that is not whole waves of packs runs
+        // padded to them (see lamport_ar_rmsnorm_gfx1250)
+        const int row_packs =
+            hidden > 0 ? (hidden / pack_size + kLamportWave - 1) / kLamportWave * kLamportWave : 0;
+        if(hidden <= 0 || hidden % pack_size != 0 || row_packs > kLamportRowMaxThreads)
             throw std::runtime_error("lamport allreduce rmsnorm: hidden must be a multiple of " +
-                                     std::to_string(pack_size * kLamportWave) + " and at most " +
+                                     std::to_string(pack_size) + " and at most " +
                                      std::to_string(pack_size * kLamportRowMaxThreads) +
+                                     " once padded to " + std::to_string(pack_size * kLamportWave) +
                                      ", got " + std::to_string(hidden));
-        const int row_packs = hidden / pack_size;
+        if constexpr(!std::is_same_v<T, OutT> && QUANT_KIND == LamportRmsQuant::kMxfp8)
+            if(row_packs * pack_size != hidden && (hidden / pack_size) % 4 != 0)
+                throw std::runtime_error(
+                    "lamport allreduce rmsnorm MXFP8: a padded hidden must be a multiple of 32, got " +
+                    std::to_string(hidden));
         const int64_t packs = rows * row_packs;
         if(packs > slot)
             throw std::runtime_error("lamport allreduce rmsnorm: " + std::to_string(packs * 16) +
