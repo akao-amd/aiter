@@ -536,7 +536,8 @@ def gemm_a8w8(
             RMSNorm). Returns shape (NUM_KSPLIT, M, N) instead of (M, N).
         backend (str): "triton" (default) or "gluon". On gfx1250 the gluon backend
             runs the PTPC kernel. Its limits are: FP8 E4M3 inputs, and x and w
-            contiguous along K. N can be any size.
+            contiguous along K. N can be any size. Use "gluon_dense" for the
+            gfx1250 bandwidth-bound dense kernel without split-K.
         w_k_tail_negated (bool): w comes from gemm_a8w8_negate_w_k_tail. Only for the
             gluon backend on gfx1250. The kernel then needs no pass over x for the
             FP8 WMMA truncation fix.
@@ -561,7 +562,14 @@ def gemm_a8w8(
     assert backend in (
         "triton",
         "gluon",
-    ), f"Unknown backend '{backend}', must be 'triton' or 'gluon'"
+        "gluon_dense",
+    ), f"Unknown backend '{backend}'"
+
+    if backend == "gluon_dense":
+        assert get_arch() in _GLUON_PTPC_ARCHS, "gluon_dense requires gfx1250"
+        assert not skip_reduce, "gluon_dense has no split-K"
+        assert not w_k_tail_negated, "gluon_dense requires an unmodified weight"
+        return _gemm_a8w8_gluon_gfx1250(x, w, x_scale, w_scale, bias, dtype, y, config)
 
     if backend == "gluon":
         assert (
@@ -710,6 +718,88 @@ def gemm_a8w8(
             KERNEL_NAME="_gemm_a8w8_reduce_kernel",
         )
 
+    return y
+
+
+def _gemm_a8w8_gluon_gfx1250(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None,
+    dtype: torch.dtype,
+    y: torch.Tensor | None,
+    config: dict | None,
+) -> torch.Tensor:
+    """gfx1250 FP8 ptpc GEMM: e4m3 x [M, K] and w [N, K] (unit K stride, 16-byte row strides), fp32 x_scale with
+    M elements and w_scale with N elements, bias [N] added in the epilogue. Any K: the last K tile is zero-filled.
+    """
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a8w8 import (
+        WMMA_K_FP8,
+        _gemm_a8w8_gfx1250_bandwidth_bound_kernel,
+    )
+    from aiter.ops.triton._gluon_kernels.gfx1250.gemm.basic.gemm_a16w16 import (
+        create_shared_layouts,
+        create_wmma_layouts,
+    )
+
+    M, K = x.shape
+    N = w.shape[0]
+    assert (
+        x.dtype == w.dtype == torch.float8_e4m3fn
+    ), f"gfx1250 gluon gemm_a8w8 takes e4m3fn x and w, got {x.dtype} and {w.dtype}"
+    assert x.stride(1) == 1 and w.stride(1) == 1, "x and w need unit K stride"
+    assert (
+        x.stride(0) % 16 == 0 and w.stride(0) % 16 == 0
+    ), "TDM needs 16-byte row strides"
+    for name, t, n in (("x_scale", x_scale, M), ("w_scale", w_scale, N)):
+        assert (
+            t.dtype == torch.float32 and t.numel() == n and t.is_contiguous()
+        ), f"{name} must be contiguous fp32 with {n} elements, got {t.dtype} {tuple(t.shape)}"
+    assert bias is None or (bias.numel() == N and bias.is_contiguous())
+    if y is None:
+        y = torch.empty((M, N), dtype=dtype, device=x.device)
+    assert y.shape == (M, N) and y.stride(1) == 1
+    if M == 0:
+        return y
+    if config is None:
+        config, _ = get_gemm_config("GEMM-A8W8", M, N, K, backend="gluon")
+    block_m, block_n, block_k = config["BLOCK_M"], config["BLOCK_N"], config["BLOCK_K"]
+    assert block_k % WMMA_K_FP8 == 0, f"BLOCK_K must be a multiple of {WMMA_K_FP8}"
+    num_buffers = max(1, min(config["NUM_BUFFERS"], triton.cdiv(K, block_k)))
+    wmma_layout, operand_a, operand_b = create_wmma_layouts(
+        config["num_warps"], instr_k=WMMA_K_FP8
+    )
+    # TN: x [M, K] and w [N, K] are both K-contiguous; 8-bit elements size the TDM pad interval.
+    shared_a, shared_b = create_shared_layouts(block_m, block_n, block_k, "TN", 8)
+    _LOGGER.info("GEMM_A8W8 [gluon/gfx1250]: x=%s w=%s", tuple(x.shape), tuple(w.shape))
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    _gemm_a8w8_gfx1250_bandwidth_bound_kernel[grid](
+        x,
+        w,
+        y,
+        x_scale,
+        w_scale,
+        bias,
+        M,
+        N,
+        K,
+        x.stride(0),
+        w.stride(0),
+        y.stride(0),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        NUM_BUFFERS=num_buffers,
+        SHARED_LAYOUT_A=shared_a,
+        SHARED_LAYOUT_B=shared_b,
+        WMMA_LAYOUT=wmma_layout,
+        OPERAND_LAYOUT_A=operand_a,
+        OPERAND_LAYOUT_B=operand_b,
+        ADD_BIAS=bias is not None,
+        num_warps=config["num_warps"],
+        waves_per_eu=config["waves_per_eu"],
+    )
     return y
 
 
