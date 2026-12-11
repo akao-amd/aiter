@@ -176,6 +176,7 @@ class ResidencyProof:
         if self.resources.vgprs > 1024 // waves_per_simd:
             raise ResourceRefusal(
                 "compiled VGPR allocation cannot fit the required resident waves"
+                f" (vgprs {self.resources.vgprs} > {1024 // waves_per_simd})"
             )
         # The shared allocator requests 1024-byte alignment. Hardware occupancy
         # accounts for additional register/LDS allocation granules and SGPRs.

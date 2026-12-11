@@ -228,13 +228,19 @@ def fence(order, scope):
     fx.memory_fence(ordering=order, syncscope=scope)
 
 
+# (experiment copy) MEGA_STATIC_NOFORCE=1: the static path's forced device-scope releases
+# follow the default (off, as on the legacy path). MEGA_STATIC_NOACQ=1: no device-scope acquire.
+_STATIC_NOFORCE = __import__("os").environ.get("MEGA_STATIC_NOFORCE", "0") == "1"
+_STATIC_NOACQ = __import__("os").environ.get("MEGA_STATIC_NOACQ", "0") == "1"
+
+
 def rel_agent(force=False):
-    if force or "nofence" not in _EXP:
+    if (force and not _STATIC_NOFORCE) or "nofence" not in _EXP:
         fence(fx.AtomicOrdering.Release, AGENT)
 
 
 def acq_agent():
-    if "noacq" not in _EXP:
+    if "noacq" not in _EXP and not _STATIC_NOACQ:
         fence(fx.AtomicOrdering.Acquire, AGENT)
 
 
@@ -259,6 +265,15 @@ def rel_wg():
 
 def acq_wg():
     fence(fx.AtomicOrdering.Acquire, WG)
+
+
+def wait_stores():
+    """This wave's stores complete (s_wait_storecnt 0): a workgroup-scope release without
+    its wait for the loads in flight."""
+    from flydsl._mlir.dialects import llvm as _llvm
+
+    _llvm.InlineAsmOp(res=None, operands_=[], asm_string="s_wait_storecnt 0x0", constraints="",
+                      has_side_effects=True, is_align_stack=False)
 
 
 # ---- LDS words (one byte arena, addressed by i32 byte offsets) ----
@@ -448,11 +463,75 @@ def bf16x8_f32(v4):
     return out
 
 
-def quant_static_fp8_block32(v4s, scale):
+# (experiment copy) MEGA_FDIV: a static scale's divisions (x / scale: every element of a row,
+# and of G1's output) without the f32 division, which is ~12 VALU instructions an element
+# (v_div_scale x2, v_rcp, 5 FMAs, v_div_fmas, v_div_fixup) and the placement's main cost.
+# 2: Markstein's FMA correction, with z = RN(1 / scale) divided once a wave:
+#        q = x * z;  twice: r = fma(-scale, q, x); q = fma(r, z, q);  copysign(q, x)
+#    5 instructions an element. The first correction leaves q within an ulp of x / scale
+#    (x * z alone may be 1.5 away); the second then rounds x / scale itself (its residual
+#    is exact: Markstein 1990; Muller et al., Handbook of FP Arithmetic, "division with an
+#    FMA"). The copysign keeps -0 / scale = -0. Not the division's bits only where x is
+#    not finite or x / scale overflows (NaN instead of inf).
+# 1: float(double(x) * (1.0 / double(scale))): the same bits too (the double product is
+#    within 2^-51 of x / scale, a quotient of two f32s is never closer than 2^-49 to a
+#    midpoint of two f32s), but f64 VALU is slow here: measured 2x slower than the division.
+# 3: stock's two formulas (the reference): the input rows x * (1 / scale), as
+#    _gather_pad_static_fp8_kernel / downcast_to_static_fp8 (one multiply an element), and
+#    G1's output value / scale, as _compute_static_fp8_quant, by 2's sequence.
+_STATIC_FDIV = int(__import__("os").environ.get("MEGA_FDIV", "0"))
+
+# (experiment copy) MEGA_FP8SAT=1: MODE.FP16_OVFL set at the kernel's entry, as every Triton
+# kernel that casts to FP8 sets it (s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 23, 1), 1).
+# With it v_cvt_scalef32_pk8_fp8_f32 saturates a finite value past the FP8 range to +-448
+# (0x7e / 0xfe); without it the byte is 0x7f / 0xff (measured: every |x / scale| > 464),
+# which stock never produces for a finite quotient.
+_STATIC_FP8SAT = __import__("os").environ.get("MEGA_FP8SAT", "0") == "1"
+_HWREG_MODE_FP16_OVFL = 1 | (23 << 6)  # hwreg(HW_REG_MODE, 23, 1)
+
+
+def set_fp8_saturate():
+    from flydsl._mlir.dialects import llvm as _llvm
+
+    _llvm.call_intrinsic(None, "llvm.amdgcn.s.setreg",
+                         [fx.Int32(_HWREG_MODE_FP16_OVFL).ir_value(), fx.Int32(1).ir_value()], [], [])
+
+
+def static_recip(scale, rows=False):
+    """What static_div takes for a scale: divided once (None: it divides).
+    rows: the input rows' quant (not G1's output)."""
+    if _STATIC_FDIV == 1:
+        return fx.Float64(1.0) / fx.Float32(scale).to(fx.Float64)
+    if _STATIC_FDIV == 3 and rows:
+        return fx.Float32(1.0) / fx.Float32(scale)
+    if _STATIC_FDIV in (2, 3):
+        return (fx.Float32(1.0) / fx.Float32(scale), fx.Float32(0.0) - fx.Float32(scale))
+    return None
+
+
+def static_div(value, scale, recip, rows=False):
+    if _STATIC_FDIV == 1:
+        return (fx.Float32(value).to(fx.Float64) * recip).to(fx.Float32)
+    if _STATIC_FDIV == 3 and rows:
+        return fx.Float32(value) * recip
+    if _STATIC_FDIV in (2, 3):
+        x = fx.Float32(value)
+        z, neg = recip
+        q = x * z
+        for _ in range_constexpr(2):
+            r = fx.Float32(fx.math.fma(neg, q, x))
+            q = fx.Float32(fx.math.fma(r, z, q))
+        return fx.Float32(fx.math.copysign(q, x))
+    return value / scale
+
+
+def quant_static_fp8_block32(v4s, scale, recip=None):
     """E4M3FN bits with the original scalar division and no block-scale estimate."""
     words = []
+    if recip is None:
+        recip = static_recip(scale, rows=True)
     for v in v4s:
-        vals = [value / scale for value in bf16x8_f32(v)]
+        vals = [static_div(value, scale, recip, rows=True) for value in bf16x8_f32(v)]
         packed = fx.Vector(rocdl.cvt_scalef32_pk8_fp8_f32(
             T.vec(2, T.i32),
             fx.Vector.from_elements(vals, fx.Float32).ir_value(),

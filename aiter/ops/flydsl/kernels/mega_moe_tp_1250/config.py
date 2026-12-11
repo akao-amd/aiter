@@ -121,13 +121,19 @@ def gpt_oss_scratch_shapes(bucket_rows: int, cfg=None, experts: int = 128) -> di
         raise ValueError("experts must be in [1, E_MAX]")
     cfg = gpt_oss_launch_cfg() if cfg is None else cfg
     cm = (bucket_rows * 4 + experts * cfg.align_m + 255) // 256 * 256
+    # (experiment copy) MEGA_SLOTS: a1 by (expert, arrival), (rows + 63) // 64 * 64 rows an expert
+    a1_rows = cm
+    if int(__import__("os").environ.get("MEGA_SLOTS", "0")):
+        a1_rows = max(cm, experts * ((bucket_rows + 63) // 64 * 64))
     return {
         "cm": cm,
-        "a1": (cm, 3072), "a1s": (cm, 96),
+        "a1": (a1_rows, 3072), "a1s": (cm, 96),
         "a2": (cm, 1536), "a2s": (cm, 48),
         "route_out": (cm, 3072), "psum": (experts,),
         "rpos": (bucket_rows, 4), "route_map": (cm,),
-        "ctrl": (CTRL_INTS,), "tcnt": (tcnt_ints(cm),),
+        # (experiment copy) MEGA_TS=1: room for the per-CTA phase stamps after the ctrl ints
+        "ctrl": (CTRL_INTS + (TS_INTS if __import__("os").environ.get("MEGA_TS", "0") == "1" else 0),),
+        "tcnt": (tcnt_ints(cm),),
         "flags": (FLAG_INTS,), "out": (bucket_rows, 2880),
     }
 

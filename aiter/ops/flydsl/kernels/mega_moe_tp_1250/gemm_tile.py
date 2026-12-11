@@ -32,7 +32,7 @@ from ..gemm_common_gfx1250 import (
     workgroup_barrier,
 )
 from ..kernels_common import ceildiv
-from .device import acq_agent, acq_wg, ld_f32, ld_i32, spin_agent
+from .device import acq_agent, acq_wg, ld_f32, ld_i32, spin_agent, static_div, static_recip
 from ..mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
     tensor_store_gather,
@@ -171,6 +171,7 @@ def make_gemm_a8w4_tdm_task(
     static_fp8=0,
     live_k=0,
     live_n=0,
+    static_scatter=0,
 ):
     """Build the per-tile body of the grouped A8W4 TDM GEMM (all arguments are
     compile-time). Returns ``(gemm_task, block, kernel name)``: with ``persistent_workers`` the
@@ -302,6 +303,7 @@ def make_gemm_a8w4_tdm_task(
         static_fp8,
         live_k,
         live_n,
+        static_scatter,
     )
     _ = cache_tag
     if enable_ep_scatter:
@@ -463,7 +465,7 @@ def make_gemm_a8w4_tdm_task(
     _waves_per_tensor = (
         f"_wpt{num_waves_per_tensor_tdm}" if num_waves_per_tensor_tdm != 2 else ""
     )
-    _ep = "_epscatter" if enable_ep_scatter else ""
+    _ep = "_epscatter" if enable_ep_scatter else ("_sscat" if static_scatter else "")
     _mma_group = (
         f"_mg{sched_mg}"
         if sched_fg == sched_mg
@@ -1942,7 +1944,8 @@ def make_gemm_a8w4_tdm_task(
 
                             if const_expr(static_fp8):
                                 output_scale = ld_f32(fx.ptrtoint(arg_output_scale))
-                                all_vals = [value / output_scale for value in all_vals]
+                                output_recip = static_recip(output_scale)
+                                all_vals = [static_div(value, output_scale, output_recip) for value in all_vals]
                                 scale_f32, e8m0_byte = fx.Float32(1.0), fx.Int8(127)
                             else:
                                 scale_f32, e8m0_byte = emit_amax_e8m0_native_scale(
@@ -2346,6 +2349,57 @@ def make_gemm_a8w4_tdm_task(
                             issue_scatter_group(group, scatter_vector, vector_pass)
                     else:
                         issue_scatter_group(group, scatter_vector, vector_pass)
+                tdm_ops.tensor_wait(0)
+            elif const_expr(static_scatter):
+                # (experiment) static fused scatter: tile row r goes to global row
+                # grouped_routes[blk_m + r] of C (its route: token * topk + k), by TDM
+                # gather-stores of 8 row indices, so a token's route rows are contiguous
+                # for the combine. A pad row or a dropped route takes the index i32_m (the
+                # OOB bound: the hardware drops it); the LDS row's pad columns fall past
+                # tensor_dim0. static_scatter: C's row stride in elements.
+                assert static_fp8 and not stage1_act and not c_sep
+                _sc_oob = fx.Int32(i32_m)
+                _sc_view = tensor_view(
+                    fx.recast_iter(oc, arg_c), (_sc_oob, STORE_N), (static_scatter, 1)
+                )
+                _sc_lds = tensor_view(
+                    fx.recast_iter(oc, c_base), (tile_m, STORE_PITCH), (STORE_PITCH, 1)
+                )
+
+                def issue_static_scatter(group):
+                    base_row = group * fx.Int32(SCATTER_GROUP_ROWS)
+                    row_lane = base_row + lane % fx.Int32(SCATTER_GROUP_ROWS)
+                    route_lane = ld_i32(fx.ptrtoint(arg_grouped_routes)
+                                        + fx.Int64(blk_m + row_lane) * 4)
+                    idx_lane = ((row_lane < mn_oob) & (route_lane >= fx.Int32(0))).select(
+                        route_lane, _sc_oob)
+                    row_indices = [
+                        fx.Int32(rocdl.readlane(T.i32, _raw(idx_lane), _raw(fx.Int32(i))))
+                        for i in range_constexpr(SCATTER_GROUP_ROWS)
+                    ]
+                    desc = make_tensor_gather_descriptor(
+                        _sc_view,
+                        _sc_lds,
+                        row_indices,
+                        row_width=STORE_PITCH,
+                        tensor_dim0=STORE_N,
+                        tensor_dim1=_sc_oob.ir_value(),
+                        stride=static_scatter,
+                        elem_bytes=2,
+                        index_size=32,
+                        lds_byte_offset=fx.index_cast(
+                            T.index, base_row * fx.Int32(STORE_PITCH * 2)),
+                        global_byte_offset=blk_n * 2,
+                    )
+                    tensor_store_gather(desc)
+
+                for scatter_pass in range_constexpr(ceildiv(scatter_groups, num_waves)):
+                    group = wave + fx.Int32(scatter_pass * num_waves)
+                    if const_expr(scatter_groups % num_waves):
+                        if group < fx.Int32(scatter_groups):
+                            issue_static_scatter(group)
+                    else:
+                        issue_static_scatter(group)
                 tdm_ops.tensor_wait(0)
             elif const_expr(q8_rows):
                 # MXFP8 rows of 2 N bytes (a bf16 row's footprint): N fp8 payload

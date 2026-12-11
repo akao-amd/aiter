@@ -69,7 +69,7 @@ from .device import _EXP_NOFENCE
 from .dense_tile import make_dense_task
 from .config import ERR_SH1, ERR_SH2, ERR_SH3
 from .config import DEADLINE, ERR_LL_GATE, ERR_LL_HIST, ERR_LL_IDS, ERR_LL_ROWS, ERR_LL_TW, ERR_LL_Y
-from .device import AGENT, SPIN_SLEEP, before, gptr, ld_sys64, now, prefetch_kernel_code
+from .device import AGENT, SPIN_SLEEP, before, gptr, ld_sys64, now, prefetch_kernel_code, wait_stores
 from flydsl.expr import rocdl
 from .device import (
     device_trap,
@@ -458,7 +458,90 @@ def compile_mega_moe_tp_1250(
         name += f"_ug{g1.soa}{g2.soa}w{g1.tdm_w}{g2.tdm_w}"
     if STATIC:
         name += f"_staticfp8_h{live_h}i{live_i}b{int(down_bias)}"
-    TS = not STATIC and os.environ.get("MEGA_TS", "0") == "1"
+    TS = os.environ.get("MEGA_TS", "0") == "1"  # (experiment copy: also on the static path)
+    from .device import _STATIC_NOFORCE, _STATIC_NOACQ, _STATIC_FDIV, _STATIC_FP8SAT, set_fp8_saturate
+
+    # (experiment) MEGA_DOV: the static dispatch after megamoe_opt's dispatch-GEMM overlap
+    # (AITER_LM_DISPATCH_OVERLAP): every token's FP8 row is quantized once, at kernel entry,
+    # into a staging row by the last CTAs (it overlaps the route count of the others); a route
+    # then copies its token's staged row into its slot and counts it into its m-tile's
+    # arrival counter. 1: one device-scope release per route wave (as the route placement
+    # without it). 2: one per CTA, after its waves' rows (its routes then counted in).
+    # The staging rows are a1's free tail (rows CM_C - 1 - mmax ..), never an expert's.
+    DOV = int(os.environ.get("MEGA_DOV", "0")) if STATIC else 0
+    if DOV:
+        name += f"_dov{DOV}"
+        DOV_ROW0 = CM_C - 1 - mmax
+        assert DOV_ROW0 >= mmax * TOPK + min(E, mmax * TOPK) * (AM - 1), "no free a1 tail for the staging rows"
+        assert NBLK % WAVE == 0 and live_h % 32 == 0
+        assert DOV == 1 or mmax * TOPK <= GW, "MEGA_DOV=2 / 3 need one route per wave"
+        # 3: as 2, with the route's slot atomic issued before the stage gate (it returns during
+        # the wait) and the staged row's loads before the slot is read.
+    # (experiment) MEGA_EARLY=1: the static dispatch after ROCm/aiter#7345's slots dispatch
+    # (megakernel/dispatch_slots.py produce): a wave's route is issued at kernel entry, before
+    # the route count -- its x row's loads first, then its slot atomic (the fill counter needs
+    # no expert start), the row quantized in registers while both are in flight; no branch
+    # around a load. Once the expert starts are known the wave only stores the row, its map
+    # entries and its counters. Routes past the first of a wave (more routes than waves) keep
+    # the placement after the count.
+    ED = STATIC and not DOV and os.environ.get("MEGA_EARLY", "0") == "1"
+    if ED:
+        name += "_ed"
+        assert NBLK % WAVE == 0 and live_h % 32 == 0 and NB_PER_LANE * WAVE == H // 32
+    # (experiment) MEGA_G1BF=1: a G1 task of the dynamic queue issues its B (weight) prologue
+    # before it waits for its m-tile's rows, inside the tile (a_wait), as the G2 tasks and
+    # the static order's G1 tasks already do. Without it the task first resolves its
+    # dependency -- its expert by 7 dependent psum loads from memory, the counter's load,
+    # the acquire, a barrier: ~1.6 us with no weight load in flight, every G1 task. The
+    # dependency here comes from the LDS psum copy (the expert hint's bisect).
+    G1BF = (STATIC and cfg.dyn and cfg.df0 and cfg.b_first and bool(cfg.expert_hint) and not cfg.ovl
+            and os.environ.get("MEGA_G1BF", "0") == "1")
+    if G1BF:
+        name += "_g1bf"
+    # (experiment) MEGA_SLOTS=1|2: the route rows in a1 by (expert, arrival) -- row
+    # e * SCAP + off, off the route's fill atomic, as ROCm/aiter#7345's mega_slots dispatch --
+    # so a row's address needs no expert start: the wave issues its route's id and x row
+    # loads at entry, the fill atomic once the entry stores are out, and quantizes and stores
+    # the row while the experts are still counted (1: after the count's barrier; 2: before
+    # the count). After the starts' scan it only stores the route's two map entries and
+    # signals. G1 reads an m-tile's rows at the expert's slots (the task's A base shifted by
+    # e * SCAP - start[e] rows); everything after G1 keeps the compact rows. a1 is
+    # E * SCAP rows (config.gpt_oss_scratch_shapes); a1s is never written (always 127).
+    SLOTS = int(os.environ.get("MEGA_SLOTS", "0")) if (STATIC and G1BF and not DOV and not ED) else 0
+    SCAP = (tp * mmax + 63) // 64 * 64  # rows of an expert's slots (a token routes to it once)
+    SNT = SCAP // TM1  # an expert's placement counters (its m-tiles)
+    if SLOTS:
+        name += f"_sl{SLOTS}"
+        assert NBLK % WAVE == 0 and live_h % 32 == 0 and NB_PER_LANE * WAVE == H // 32
+        assert tp * mmax * TOPK <= GW, "slots: a route a wave"
+        assert SCAP % TM1 == 0 and SCAP % AM == 0 and AM % TM1 == 0
+        assert E * SNT + mmax <= CM_C
+        assert SLOTS < 4 or (AR and not LL and not AGS)
+    PLN = E * SNT if SLOTS else MTS  # placement counters before the per-token map counts
+    TSP = TS and STATIC and os.environ.get("MEGA_TS_PLACE", "0") == "1"
+    if TSP:
+        name += "_tsp"
+    CB = int(os.environ.get("MEGA_COMBINE_PAR", "0")) if STATIC else 0
+    if CB:
+        name += f"_cb{CB}"
+    # (experiment) MEGA_COMBINE_SCATTER=1|2: G2's epilogue stores a tile's rows by route
+    # (TDM gather-store; gout row = token * TOPK + k, as ROCm/aiter#7345's fused scatter)
+    # instead of by slot, so a token's TOPK route rows are contiguous and the combine
+    # addresses them without rpos. 2: the combine brings a row's TOPK route rows into
+    # LDS by one TDM load a wave and sums from LDS.
+    CS = int(os.environ.get("MEGA_COMBINE_SCATTER", "0")) if (STATIC and CB) else 0
+    if CS:
+        name += f"_cs{CS}"
+        assert not UG and not DENSE and tp == 1
+    if STATIC and _STATIC_FDIV:
+        name += f"_fd{_STATIC_FDIV}"
+    FP8SAT = STATIC and _STATIC_FP8SAT
+    if FP8SAT:
+        name += "_sat"
+    if STATIC and _STATIC_NOFORCE:
+        name += "_nf"
+    if STATIC and _STATIC_NOACQ:
+        name += "_na"
     EXP = os.environ.get("MEGA_EXP", "")  # perf experiments (device.py _EXP)
     assert not STATIC or not EXP, "static FP8 does not admit experimental phase bypasses"
     # gemmonly: G1 / G2 on the routing a previous launch left (same inputs): every
@@ -578,7 +661,7 @@ def compile_mega_moe_tp_1250(
             row_major_ascale=1,
             num_buffers=min(g1.num_buffers, ceildiv(H, g1.tile_k)),
             b_n=2 * Ip if Ip < I else 0,
-            a_wait=int(cfg.b_first and cfg.df0 and not cfg.dyn),
+            a_wait=int(cfg.b_first and cfg.df0 and (not cfg.dyn or G1BF)),
             **gemm_kw(g1, True),
         )
         task2g, b2g, _ = (None, BLK, None) if UG else make_gemm_a8w4_tdm_task(
@@ -589,6 +672,7 @@ def compile_mega_moe_tp_1250(
             num_buffers=min(g2.num_buffers, ceildiv(I, g2.tile_k)),
             b_k=Ip if Ip < I else 0,
             a_wait=int(cfg.b_first and cfg.df1),
+            static_scatter=H if CS else 0,
             **gemm_kw(g2, False),
         )
         dtask1, db1 = (make_dense_task(
@@ -713,6 +797,8 @@ def compile_mega_moe_tp_1250(
             off_xq8: fx.Int64,
             off_xs8: fx.Int64,
         ):
+            if fx.const_expr(FP8SAT):  # FP8 conversions saturate, as stock's (MODE.FP16_OVFL)
+                set_fp8_saturate()
             if fx.const_expr(IPF):  # this kernel's code into the I$ (ROCm/aiter#7827)
                 prefetch_kernel_code(NW)
             tid = fx.Int32(gpu.thread_id("x"))
@@ -778,8 +864,8 @@ def compile_mega_moe_tp_1250(
                 # Reuse the inactive deferred-list storage: one parity's CM ints
                 # hold M-tile placement counters, then per-token route-map counts.
                 placed = tcnt + i64((PDOFF + 2 * LINE) * 4) + i64(par) * (CM_C * 4)
-                route_ready = placed + MTS * 4
-                for k in range(bid * i32(BLK) + tid, MTS + mmax, NCTA * BLK):
+                route_ready = placed + PLN * 4
+                for k in range(bid * i32(BLK) + tid, PLN + mmax, NCTA * BLK):
                     st_agent(tcnt + i64((PDOFF + 2 * LINE) * 4)
                              + i64(i32(1) - par) * (CM_C * 4) + i64(k) * 4, 0)
             wgc = tcnt + (4 * MTS) * 4 + i64(par * i32(3 * SYNC_NG)) * 4
@@ -913,6 +999,112 @@ def compile_mega_moe_tp_1250(
                     return ((e_ < i32(0)) | (e_ >= i32(E))).select(i32(-1), e_)
                 return ld_i32(mine + off_ids + (i64(arow(t)) * TOPK + i64(k)) * 4)
 
+            if fx.const_expr(SLOTS):
+                # The wave's route gw (none: the last route's loads, nothing stored): its id
+                # and its x row's loads (a block past live_h reads the last live one and
+                # stores 0; a row past the live rows reads the last live row).
+                sl_nr = Tt * i32(TOPK)
+                sl_r = fx.min(gw, sl_nr - i32(1))
+                sl_t = sl_r // i32(TOPK)
+                sl_e = ids_at(sl_t, sl_r - sl_t * i32(TOPK))
+                sl_tx = fx.max(fx.min(sl_t, live_rows - i32(1)), i32(0))
+                sl_w = []
+
+                def sl_loads():
+                    for sb in range_constexpr(NB_PER_LANE):
+                        sl_col = fx.min(i32(sb * WAVE) + lane, i32(live_h // 32 - 1))
+                        sl_src = x_in + i64(sl_tx) * (live_h * 2) + i64(sl_col) * 64
+                        sl_w.append([ld_v4(sl_src + j * 16) for j in range_constexpr(4)])
+
+                # 3: the row's loads only after the last fence before the count (a release /
+                # acquire fence waits for every load in flight: at entry they held the
+                # entry stores' release for the row, +0.8 us)
+                if fx.const_expr(SLOTS != 3):
+                    sl_loads()
+
+                def sl_fill():
+                    """the route's arrival in its expert (lane 0; -1: no route / dropped)"""
+                    o_ = i32(-1)
+                    if (lane == i32(0)) & (gw < sl_nr) & (sl_e >= i32(0)):
+                        o_ = add_agent(fillb + i64(sl_e) * 4, 1)
+                    return o_
+
+                def sl_store(off_):
+                    """the route's row, quantized, to its expert's slot off_ (lane 0's)"""
+                    so_ = rdlane(off_, 0)
+                    if (gw < sl_nr) & (so_ >= i32(0)):
+                        if so_ < i32(SCAP):
+                            sl_dst = a1_addr + (i64(sl_e) * SCAP + i64(so_)) * H + i64(lane) * 32
+                            for sb in range_constexpr(NB_PER_LANE):
+                                sl_p0, sl_p1 = quant_static_fp8_block32(sl_w[sb], scale1)
+                                sl_live = (i32(sb * WAVE) + lane) < i32(live_h // 32)
+                                st_v4(sl_dst + sb * WAVE * 32, fx.Vector.from_elements(
+                                    [sl_live.select(fx.Int32(sl_p0[q]), i32(0)) for q in range_constexpr(4)],
+                                    fx.Int32))
+                                st_v4(sl_dst + sb * WAVE * 32 + 16, fx.Vector.from_elements(
+                                    [sl_live.select(fx.Int32(sl_p1[q]), i32(0)) for q in range_constexpr(4)],
+                                    fx.Int32))
+                        else:  # an expert named by more routes than tokens: no slot
+                            if lane == i32(0):
+                                fx.atomic_or(gptr(err), i32(ERR_INPUT), syncscope=AGENT)
+            if fx.const_expr(ED):
+                # A wave's first route gw (none: the last route's loads, nothing stored).
+                # Its id, then its x row (a block past live_h reads the last live one and
+                # stores 0; a row past the live rows reads the last live row), then the slot
+                # atomic: loads retire in issue order, so the quantize waits for the row only.
+                ed_nr = Tt * i32(TOPK)
+                ed_r = fx.min(gw, ed_nr - i32(1))
+                ed_t = ed_r // i32(TOPK)
+                ed_e = ids_at(ed_t, ed_r - ed_t * i32(TOPK))
+                ed_tx = fx.max(fx.min(ed_t, live_rows - i32(1)), i32(0))
+                ed_w = []
+                for sb in range_constexpr(NB_PER_LANE):
+                    ed_col = fx.min(i32(sb * WAVE) + lane, i32(live_h // 32 - 1))
+                    ed_src = x_in + i64(ed_tx) * (live_h * 2) + i64(ed_col) * 64
+                    ed_w.append([ld_v4(ed_src + j * 16) for j in range_constexpr(4)])
+                ed_off = i32(-1)
+                if (lane == i32(0)) & (gw < ed_nr) & (ed_e >= i32(0)):
+                    ed_off = add_agent(fillb + i64(ed_e) * 4, 1)
+                ed_q = []
+                for sb in range_constexpr(NB_PER_LANE):
+                    ed_p0, ed_p1 = quant_static_fp8_block32(ed_w[sb], scale1)
+                    ed_live = (i32(sb * WAVE) + lane) < i32(live_h // 32)
+                    ed_q.append((
+                        fx.Vector.from_elements(
+                            [ed_live.select(fx.Int32(ed_p0[q]), i32(0)) for q in range_constexpr(4)], fx.Int32),
+                        fx.Vector.from_elements(
+                            [ed_live.select(fx.Int32(ed_p1[q]), i32(0)) for q in range_constexpr(4)], fx.Int32),
+                    ))
+            if fx.const_expr(DOV):
+                # Every token's static FP8 row once into its staging row, by the last
+                # ceil(m / NW) CTAs (they own no route unless the grid is short): wave
+                # GW - 1 - gw stages token t. Every load of the row goes out before its
+                # first quantize; a block past live_h reads the last live one and stores 0.
+                dov_stage = a1_addr + i64(DOV_ROW0) * H
+                dov_ns = fx.min(ceildiv(m, i32(NW)), i32(NCTA))
+                if (i32(NCTA - 1) - bid) * i32(NW) < m:
+                    for dv_t in range(i32(GW - 1) - gw, m, GW):
+                        dv_ok, dv_w = [], []
+                        for sb in range_constexpr(NB_PER_LANE):
+                            dv_col = i32(sb * WAVE) + lane
+                            dv_ok.append(dv_col < i32(live_h // 32))
+                            dv_src = x_in + i64(dv_t) * (live_h * 2) + i64(fx.min(dv_col, i32(live_h // 32 - 1))) * 64
+                            dv_w.append([ld_v4(dv_src + j * 16) for j in range_constexpr(4)])
+                        for sb in range_constexpr(NB_PER_LANE):
+                            dv_p0, dv_p1 = quant_static_fp8_block32(dv_w[sb], scale1)
+                            dv_p0 = fx.Vector.from_elements(
+                                [dv_ok[sb].select(fx.Int32(dv_p0[q]), i32(0)) for q in range_constexpr(4)], fx.Int32)
+                            dv_p1 = fx.Vector.from_elements(
+                                [dv_ok[sb].select(fx.Int32(dv_p1[q]), i32(0)) for q in range_constexpr(4)], fx.Int32)
+                            dv_dst = dov_stage + i64(dv_t) * H + i64(i32(sb * WAVE) + lane) * 32
+                            st_v4(dv_dst, dv_p0)
+                            st_v4(dv_dst + 16, dv_p1)
+                    rel_wg()
+                    gpu.barrier()
+                    if tid == i32(0):  # this CTA's staged rows are out
+                        rel_agent(force=True)
+                        add_agent(wgc, 1)
+                    ts(15)  # (experiment) this CTA's tokens staged
             if fx.const_expr(not GEMMONLY):  # experiment: GEMM phases only
                 # ---------------- AG: own rows -> MXFP4, pushed to every rank ----------
                 if fx.const_expr(AGS):
@@ -1126,9 +1318,15 @@ def compile_mega_moe_tp_1250(
                                         base + off_tw + (dr * TOPK + i64(lane)) * 4,
                                         twv.bitcast(fx.Int32),
                                     )
-                ts(15)
+                if fx.const_expr(not DOV):
+                    ts(15)
                 if fx.const_expr(not LL):  # (LL: no drain, no signal; readers poll)
-                    rel_wg()
+                    if fx.const_expr(SLOTS in (4, 5)):
+                        # the entry stores drained, without the fence: a fence (any scope,
+                        # either order) waits for the loads in flight too -- here the row's
+                        wait_stores()
+                    else:
+                        rel_wg()
                     gpu.barrier()
                 if tid == i32(0):
                     if fx.const_expr(QO):  # this CTA's quantized tokens are out
@@ -1148,6 +1346,10 @@ def compile_mega_moe_tp_1250(
                     ts(16)
                     ts(17)
                 ts(1)
+                if fx.const_expr(SLOTS and SLOTS != 3):  # (the id is back: the entry stores drained meanwhile)
+                    sl_off = sl_fill()
+                    if fx.const_expr(SLOTS == 2):
+                        sl_store(sl_off)
                 if fx.const_expr(WPF):
                     # W1 into the cache while the AG is in flight (HBM idle): real loads, a 64 B
                     # line a lane, folded into a word (so they are not dropped); the waves
@@ -1194,8 +1396,12 @@ def compile_mega_moe_tp_1250(
                     )
                     acq_sys()
                 gpu.barrier()
-                acq_wg()
+                if fx.const_expr(SLOTS not in (4, 6)):  # (4: nothing to acquire -- AR: the ids are an input)
+                    acq_wg()
                 ts(2)
+                if fx.const_expr(SLOTS == 3):
+                    sl_loads()
+                    sl_off = sl_fill()
                 for e in range(tid, E, BLK):
                     lds_st(L + L_HIST + e * 4, 0)
                 gpu.barrier()
@@ -1238,6 +1444,8 @@ def compile_mega_moe_tp_1250(
                     ts(12)
                     barrier(1)
                 ts(3)
+                if fx.const_expr(SLOTS and SLOTS != 2):
+                    sl_store(sl_off)
                 # ---------------- R2: expert starts, placement, A rows -----------------
                 # expert starts: an exclusive scan of the AM-aligned counts. A thread
                 # owns EPT consecutive experts; a wave scans its threads' sums by
@@ -1368,7 +1576,176 @@ def compile_mega_moe_tp_1250(
                         rel_wg()
                         if pos >= i32(0):
                             add_agent(placed + i64(eidl) * 4, 1)
-                for sr in range(gw, nr if STATIC else 0, GW):
+                if fx.const_expr(DOV == 3):
+                    dv3_st = gw // i32(TOPK)
+                    dv3_pos = i32(-1)
+                    if gw < nr:
+                        if lane == i32(0):
+                            dv3_e = ids_at(dv3_st, gw - dv3_st * i32(TOPK))
+                            if dv3_e >= i32(0):
+                                dv3_pos = lds_ld(L + L_HIST + dv3_e * 4) + add_agent(fillb + i64(dv3_e) * 4, 1)
+                                st_i32(fx.ptrtoint(sa1s) + i64(dv3_pos) * 4, gw)
+                            st_i32(rpos + i64(gw) * 4, dv3_pos)
+                    if bid * i32(NW) < nr:
+                        if tid == i32(0):
+                            spin_agent(wgc, dov_ns, err, ERR_DF, trap_on_timeout=True)
+                            acq_agent()
+                        gpu.barrier()
+                        acq_wg()
+                        if fx.const_expr(TSP):
+                            ts(12)  # (experiment) the stage gate passed
+                        dv3_slot = i32(-1)
+                        if gw < nr:
+                            dv3_src = dov_stage + i64(dv3_st) * H + i64(lane) * 32
+                            dv3_c = [[ld_v4(dv3_src + sb * WAVE * 32), ld_v4(dv3_src + sb * WAVE * 32 + 16)]
+                                     for sb in range_constexpr(NB_PER_LANE)]
+                            dv3_slot = rdlane(dv3_pos, 0)
+                            if dv3_slot >= i32(0):
+                                dv3_dst = a1_addr + i64(dv3_slot) * H + i64(lane) * 32
+                                for sb in range_constexpr(NB_PER_LANE):
+                                    st_v4(dv3_dst + sb * WAVE * 32, dv3_c[sb][0])
+                                    st_v4(dv3_dst + sb * WAVE * 32 + 16, dv3_c[sb][1])
+                                    st_i8(a1s_addr + i64(dv3_slot) * XS + i64(i32(sb * WAVE) + lane), 127)
+                        if fx.const_expr(TSP):
+                            ts(22)  # (experiment) row copied (stores issued)
+                        rel_wg()
+                        gpu.barrier()
+                        if fx.const_expr(TSP):
+                            ts(23)  # (experiment) workgroup release + barrier
+                        if tid == i32(0):
+                            rel_agent(force=True)
+                        gpu.barrier()
+                        if fx.const_expr(TSP):
+                            ts(16)  # (experiment) device-scope release done
+                        if (lane == i32(0)) & (gw < nr):
+                            if dv3_slot >= i32(0):
+                                add_agent(placed + i64(dv3_slot // i32(g1.tile_m)) * 4, 1)
+                            add_agent(route_ready + i64(dv3_st) * 4, 1)
+                        if fx.const_expr(TSP):
+                            ts(17)  # (experiment) m-tile and row counters added
+                if fx.const_expr(DOV in (1, 2)):
+                    # Every token staged (the stagers' counter) before a staged row is read.
+                    if bid * i32(NW) < nr:
+                        if tid == i32(0):
+                            spin_agent(wgc, dov_ns, err, ERR_DF, trap_on_timeout=True)
+                            acq_agent()
+                        gpu.barrier()
+                        acq_wg()
+                        if fx.const_expr(TSP):
+                            ts(12)  # (experiment) the stage gate passed
+                    dov_slot = i32(-1)
+                    dov_tok = i32(0)
+                    for sr in range(gw, nr, GW):
+                        st = sr // i32(TOPK)
+                        sk = sr - st * i32(TOPK)
+                        pos = i32(-1)
+                        if lane == i32(0):
+                            se = ids_at(st, sk)
+                            if se >= i32(0):
+                                pos = lds_ld(L + L_HIST + se * 4) + add_agent(fillb + i64(se) * 4, 1)
+                                st_i32(fx.ptrtoint(sa1s) + i64(pos) * 4, sr)
+                            st_i32(rpos + i64(sr) * 4, pos)
+                        slot = rdlane(pos, 0)
+                        if slot >= i32(0):
+                            # the staged row's loads all out, then its stores (no branch between)
+                            dv_src = dov_stage + i64(st) * H + i64(lane) * 32
+                            dv_c = [[ld_v4(dv_src + sb * WAVE * 32), ld_v4(dv_src + sb * WAVE * 32 + 16)]
+                                    for sb in range_constexpr(NB_PER_LANE)]
+                            dv_dst = a1_addr + i64(slot) * H + i64(lane) * 32
+                            for sb in range_constexpr(NB_PER_LANE):
+                                st_v4(dv_dst + sb * WAVE * 32, dv_c[sb][0])
+                                st_v4(dv_dst + sb * WAVE * 32 + 16, dv_c[sb][1])
+                                st_i8(a1s_addr + i64(slot) * XS + i64(i32(sb * WAVE) + lane), 127)
+                        if fx.const_expr(TSP):
+                            ts(22)  # (experiment) row copied (stores issued)
+                        if fx.const_expr(DOV == 1):
+                            rel_wg()
+                            if lane == i32(0):
+                                rel_agent(force=True)
+                                if slot >= i32(0):
+                                    add_agent(placed + i64(slot // i32(g1.tile_m)) * 4, 1)
+                                # Dropped/inactive routes count too: their -1 map is ready.
+                                add_agent(route_ready + i64(st) * 4, 1)
+                        else:
+                            dov_slot = slot
+                            dov_tok = st
+                    if fx.const_expr(DOV == 2):
+                        # one device-scope release per CTA, after its waves' rows; then each
+                        # wave counts its route into its m-tile and its token
+                        if bid * i32(NW) < nr:
+                            rel_wg()
+                            gpu.barrier()
+                            if fx.const_expr(TSP):
+                                ts(23)  # (experiment) workgroup release + barrier
+                            if tid == i32(0):
+                                rel_agent(force=True)
+                            gpu.barrier()
+                            if fx.const_expr(TSP):
+                                ts(16)  # (experiment) device-scope release done
+                            if (lane == i32(0)) & (gw < nr):
+                                if dov_slot >= i32(0):
+                                    add_agent(placed + i64(dov_slot // i32(g1.tile_m)) * 4, 1)
+                                add_agent(route_ready + i64(dov_tok) * 4, 1)
+                            if fx.const_expr(TSP):
+                                ts(17)  # (experiment) m-tile and row counters added
+                if fx.const_expr(SLOTS):
+                    if gw < nr:
+                        sl_o = rdlane(sl_off, 0)
+                        sl_ok = (sl_o >= i32(0)) & (sl_o < i32(SCAP))
+                        sl_ec = fx.max(sl_e, i32(0))
+                        sl_slot = sl_ok.select(lds_ld(L + L_HIST + sl_ec * 4) + sl_o, i32(-1))
+                        if lane == i32(0):
+                            if sl_slot >= i32(0):
+                                st_i32(fx.ptrtoint(sa1s) + i64(sl_slot) * 4, gw)
+                            st_i32(rpos + i64(gw) * 4, sl_slot)
+                        if fx.const_expr(TSP):
+                            ts(12)  # (experiment) this wave's route has its compact slot
+                        rel_wg()
+                        if fx.const_expr(TSP):
+                            ts(23)  # (experiment) workgroup release (row and map stores retired)
+                        if lane == i32(0):
+                            rel_agent(force=True)
+                            if fx.const_expr(TSP):
+                                ts(16)  # (experiment) device-scope release done
+                            if sl_slot >= i32(0):
+                                add_agent(placed + i64(sl_ec * i32(SNT) + sl_o // i32(TM1)) * 4, 1)
+                            # Dropped/inactive routes count too: their -1 map is ready.
+                            add_agent(route_ready + i64(sl_t) * 4, 1)
+                            if fx.const_expr(TSP):
+                                ts(17)  # (experiment) m-tile and row counters added
+                if fx.const_expr(ED):
+                    if gw < nr:
+                        ed_o = rdlane(ed_off, 0)
+                        ed_st = lds_ld(L + L_HIST + fx.max(ed_e, i32(0)) * 4)
+                        ed_slot = (ed_o >= i32(0)).select(ed_st + ed_o, i32(-1))
+                        if lane == i32(0):
+                            if ed_slot >= i32(0):
+                                st_i32(fx.ptrtoint(sa1s) + i64(ed_slot) * 4, gw)
+                            st_i32(rpos + i64(gw) * 4, ed_slot)
+                        if fx.const_expr(TSP):
+                            ts(12)  # (experiment) this wave's route has its slot
+                        if ed_slot >= i32(0):
+                            ed_dst = a1_addr + i64(ed_slot) * H + i64(lane) * 32
+                            for sb in range_constexpr(NB_PER_LANE):
+                                st_v4(ed_dst + sb * WAVE * 32, ed_q[sb][0])
+                                st_v4(ed_dst + sb * WAVE * 32 + 16, ed_q[sb][1])
+                                st_i8(a1s_addr + i64(ed_slot) * XS + i64(i32(sb * WAVE) + lane), 127)
+                        if fx.const_expr(TSP):
+                            ts(22)  # (experiment) row stores issued
+                        rel_wg()
+                        if fx.const_expr(TSP):
+                            ts(23)  # (experiment) workgroup release (stores retired)
+                        if lane == i32(0):
+                            rel_agent(force=True)
+                            if fx.const_expr(TSP):
+                                ts(16)  # (experiment) device-scope release done
+                            if ed_slot >= i32(0):
+                                add_agent(placed + i64(ed_slot // i32(g1.tile_m)) * 4, 1)
+                            # Dropped/inactive routes count too: their -1 map is ready.
+                            add_agent(route_ready + i64(ed_t) * 4, 1)
+                            if fx.const_expr(TSP):
+                                ts(17)  # (experiment) m-tile and row counters added
+                for sr in range(gw + (GW if ED else 0), nr if (STATIC and not DOV and not SLOTS) else 0, GW):
                     st = sr // i32(TOPK)
                     sk = sr - st * i32(TOPK)
                     pos = i32(-1)
@@ -1379,6 +1756,8 @@ def compile_mega_moe_tp_1250(
                             st_i32(fx.ptrtoint(sa1s) + i64(pos) * 4, sr)
                         st_i32(rpos + i64(sr) * 4, pos)
                     slot = rdlane(pos, 0)
+                    if fx.const_expr(TSP):
+                        ts(12)  # (experiment) this wave's route has its slot
                     if slot >= i32(0):
                         for sb in range_constexpr(NB_PER_LANE):
                             scol = i32(sb * WAVE) + lane
@@ -1393,13 +1772,21 @@ def compile_mega_moe_tp_1250(
                                 st_v4(dst, packed0)
                                 st_v4(dst + 16, packed1)
                                 st_i8(a1s_addr + i64(slot) * XS + i64(scol), 127)
+                    if fx.const_expr(TSP):
+                        ts(22)  # (experiment) row loaded, quantized, stores issued
                     rel_wg()
+                    if fx.const_expr(TSP):
+                        ts(23)  # (experiment) workgroup release (stores retired)
                     if lane == i32(0):
                         rel_agent(force=True)
+                        if fx.const_expr(TSP):
+                            ts(16)  # (experiment) device-scope release done
                         if slot >= i32(0):
                             add_agent(placed + i64(slot // i32(g1.tile_m)) * 4, 1)
                         # Dropped/inactive routes count too: their -1 map is ready.
                         add_agent(route_ready + i64(st) * 4, 1)
+                        if fx.const_expr(TSP):
+                            ts(17)  # (experiment) m-tile and row counters added
                 for pb in range(gw, ceildiv(nr, i32(RPW)) if not (SP or QP or STATIC) else 0, GW):
                     r = pb * i32(RPW) + lane
                     if fx.const_expr(XEARLY):  # the route's x row loads go out before
@@ -2100,16 +2487,39 @@ def compile_mega_moe_tp_1250(
                     if tid == i32(0):  # the next claim, in flight during this task
                         nxt = add_agent(qc, 1)
                     if tq < n1:
-                        if fx.const_expr(DF0):
-                            if tid == i32(0):
-                                p_addr, p_target = placement_dependency(tq)
-                                spin_agent(p_addr, p_target, err, ERR_DF, trap_on_timeout=STATIC)
-                                acq_agent()
-                            gpu.barrier()
-                            acq_wg()
-                        T1(a2, a1, w1, a1s, w1s, psum, a1, a2s, a2, cm, i32(2 * I),
-                              swiglu_limit, situ_beta, situ_linear_beta, tq, rows,
-                              ehint(tq, NT1), None, None, err)
+                        ts(18)  # (experiment) this CTA's latest G1 task claimed
+                        if fx.const_expr(G1BF):
+                            # the m-tile's live rows placed: waited for inside the tile, after B
+                            bf_mt = mtile_of(tq, n_mt, NT1)
+                            bf_ex = ehint(tq, NT1)
+                            bf_exc = fx.min(bf_ex, i32(E - 1))
+                            bf_tgt = fx.min(lds_ld(L + LEXP + bf_exc * 4) - bf_mt * i32(TM1), i32(TM1))
+                            bf_a1, bf_cnt = a1, placed + i64(bf_mt) * 4
+                            if fx.const_expr(SLOTS):
+                                # the expert's slots: its compact rows start at bf_st
+                                bf_st = (bf_exc > i32(0)).select(
+                                    rup(lds_ld(L + LEXP + fx.max(bf_exc - i32(1), i32(0)) * 4)), i32(0))
+                                bf_a1 = fx.inttoptr(
+                                    fx.PointerType.get(elem_ty=fx.Int8.ir_type,
+                                                       address_space=fx.AddressSpace.Global, alignment=16),
+                                    a1_addr + i64(bf_exc * i32(SCAP) - bf_st) * H)
+                                bf_cnt = placed + i64(bf_exc * i32(SNT) + bf_mt - bf_st // i32(TM1)) * 4
+                            ts(19)
+                            T1(a2, bf_a1, w1, a1s, w1s, psum, a1, a2s, a2, cm, i32(2 * I),
+                                  swiglu_limit, situ_beta, situ_linear_beta, tq, rows,
+                                  bf_ex, bf_cnt, bf_tgt, err)
+                        else:
+                            if fx.const_expr(DF0):
+                                if tid == i32(0):
+                                    p_addr, p_target = placement_dependency(tq)
+                                    spin_agent(p_addr, p_target, err, ERR_DF, trap_on_timeout=STATIC)
+                                    acq_agent()
+                                gpu.barrier()
+                                acq_wg()
+                            ts(19)  # (experiment) its placement dependency met: the tile starts
+                            T1(a2, a1, w1, a1s, w1s, psum, a1, a2s, a2, cm, i32(2 * I),
+                                  swiglu_limit, situ_beta, situ_linear_beta, tq, rows,
+                                  ehint(tq, NT1), None, None, err)
                         if fx.const_expr(g1.c_sep or UG):
                             tdm_ops.tensor_wait(0)
                         rel_wg()
@@ -2117,6 +2527,7 @@ def compile_mega_moe_tp_1250(
                         if tid == i32(0):
                             rel_agent(force=STATIC)
                             add_agent(cnt1 + i64(mtile_of(tq, n_mt, NT1)) * 4, 1)
+                        ts(9)  # (experiment) end of this CTA's latest G1 task
                     else:
                         def dyn_g2(t2):
                             cnt_t2 = cnt1 + i64(mtile_of(t2, n_mt, H // g2.tile_n)) * 4
@@ -2178,6 +2589,7 @@ def compile_mega_moe_tp_1250(
                                     add_agent(cnt2 + i64(sh_st // i32(g2.tile_m)
                                                          + sj * i32(STM // g2.tile_m)) * 4, 1)
 
+                        ts(21)  # (experiment) this CTA's latest G2 task claimed
                         if fx.const_expr(SH8):
                             if tq < n1 + n1s:
                                 dyn_sh1(tq - n1)
@@ -2188,6 +2600,7 @@ def compile_mega_moe_tp_1250(
                                     dyn_sh2(tq - n1 - n1s - n2q)
                         else:
                             dyn_g2(tq - n1)
+                        ts(10)  # (experiment) end of this CTA's latest G2 task
                     if tid == i32(0):
                         lds_st(L + Q_LDS, nxt)
                     gpu.barrier()
@@ -2305,7 +2718,73 @@ def compile_mega_moe_tp_1250(
                     acq_agent()
                     if ld_agent(err) != i32(0):
                         device_trap()
-                    for chunk in range_constexpr(ceildiv(live_h, WAVE * 8)):
+                    ts(20)  # (experiment) this row's routes are ready: the combine starts
+                    if fx.const_expr(CB > 0):
+                        # (experiment) the row's 4 slots loaded once, then CB column chunks'
+                        # 4 route loads issued together with no branch between them (a dropped
+                        # route / a pad row reads slot 0 and is selected away; a lane past
+                        # live_h reads the last live vector and does not store). Same sum order.
+                        cb_slot = [ld_i32(rpos + i64(row * i32(TOPK) + i32(k)) * 4)
+                                   for k in range_constexpr(TOPK)]
+                        cb_ok = [(cb_slot[k] >= i32(0)) & (row < live_rows) for k in range_constexpr(TOPK)]
+                        cb_src = [gout_addr + i64(cb_ok[k].select(cb_slot[k], i32(0))) * (H * 2)
+                                  for k in range_constexpr(TOPK)]
+                        if fx.const_expr(CS):  # the route's own row
+                            cb_src = [gout_addr + i64(row * i32(TOPK) + i32(k)) * (H * 2)
+                                      for k in range_constexpr(TOPK)]
+                        if fx.const_expr(CS == 2):
+                            # the row's TOPK route rows (contiguous in gout) by one TDM load
+                            # into this wave's slice of the (now idle) GEMM arena
+                            assert NW * TOPK * live_h * 2 <= LDS_BYTES
+                            cs_p8s = fx.PointerType.get(
+                                elem_ty=fx.Int8.ir_type, address_space=fx.AddressSpace.Shared, alignment=16)
+                            cs_i8g = fx.PointerType.get(
+                                elem_ty=fx.Int8.ir_type, address_space=fx.AddressSpace.Global, alignment=16)
+                            cs_ld, _ = make_lds_copy_ops(128)
+                            cs_idx0 = fx.index_cast(T.index, fx.ptrtoint(lptr))
+                            cs_off = wave * i32(TOPK * live_h * 2)
+                            cs_gt = fx.Tensor(fx.make_view(
+                                fx.inttoptr(cs_i8g, gout_addr + i64(row * i32(TOPK)) * (H * 2)),
+                                fx.make_layout((TOPK, live_h * 2), (H * 2, 1))))
+                            cs_at = fx.rocdl.make_tdm_atom(cs_gt, [None, None], strides=[H * 2, None],
+                                                           num_warps=1)
+                            fx.copy(cs_at, cs_gt, fx.Tensor(fx.make_view(
+                                fx.recast_iter(cs_p8s, lptr + cs_off),
+                                fx.make_layout((TOPK, live_h * 2), (live_h * 2, 1)))))
+                            tdm_ops.tensor_wait(0)
+                        cb_n = ceildiv(live_h, WAVE * 8)
+
+                        def cb_batch(cb_cols):
+                            if fx.const_expr(CS == 2):
+                                cb_v = [[fx.Vector(cs_ld(cs_idx0, cs_off + i32(k * live_h * 2)
+                                                         + fx.min(col, i32(live_h - 8)) * 2))
+                                         for k in range_constexpr(TOPK)] for col in cb_cols]
+                            else:
+                                cb_v = [[ld_v4(cb_src[k] + i64(fx.min(col, i32(live_h - 8))) * 2)
+                                         for k in range_constexpr(TOPK)] for col in cb_cols]
+                            for ci in range_constexpr(len(cb_cols)):
+                                col = cb_cols[ci]
+                                acc = [fx.Float32(0.0)] * 8
+                                for k in range_constexpr(TOPK):
+                                    values = bf16x8_f32(cb_v[ci][k])
+                                    acc = [acc[q] + cb_ok[k].select(values[q], fx.Float32(0.0))
+                                           for q in range_constexpr(8)]
+                                packed = fx.Vector.from_elements(acc, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
+                                if col < i32(live_h):
+                                    st_v4(y_out + i64(row) * (live_h * 2) + i64(col) * 2, packed)
+
+                        if fx.const_expr(CS == 2):
+                            # a runtime loop of CB chunks a trip (its count is not a compile-time
+                            # constant): unrolled, all the row's LDS loads are issued up front
+                            # and their 4 * TOPK * cb_n VGPRs do not fit the resident waves
+                            assert cb_n % CB == 0
+                            for c0 in range(i32(0), fx.min(m, i32(1)) * i32(cb_n), i32(CB)):
+                                cb_batch([(c0 + i32(c)) * i32(WAVE * 8) + lane * i32(8)
+                                          for c in range_constexpr(CB)])
+                        for c0 in range_constexpr(0, cb_n if CS != 2 else 0, CB):
+                            cb_batch([i32(c * WAVE * 8) + lane * i32(8)
+                                      for c in range_constexpr(c0, min(c0 + CB, cb_n))])
+                    for chunk in range_constexpr(ceildiv(live_h, WAVE * 8) if CB == 0 else 0):
                         col = i32(chunk * WAVE * 8) + lane * i32(8)
                         if col < i32(live_h):
                             acc = [fx.Float32(0.0)] * 8
@@ -2317,6 +2796,7 @@ def compile_mega_moe_tp_1250(
                                         acc = [acc[q] + values[q] for q in range_constexpr(8)]
                             packed = fx.Vector.from_elements(acc, fx.Float32).to(fx.BFloat16).bitcast(fx.Int32)
                             st_v4(y_out + i64(row) * (live_h * 2) + i64(col) * 2, packed)
+                ts(11)  # (experiment) end of the static combine: the CTA is done
             if fx.const_expr(not GEMMONLY and not STATIC):  # experiment: GEMM phases only
                 # ---------------- RS: topk sums pushed to the owner rank ----------------
                 # unit (token t, column chunk cu of CW elements): lane k < TOPK fetches
