@@ -5,6 +5,7 @@ launch configs of the three dispatch paths."""
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 MAX_TP = 8
@@ -103,11 +104,12 @@ def tcnt_ints(cm: int) -> int:
 
 
 def gpt_oss_launch_cfg() -> LaunchCfg:
-    """Initial static-FP8 candidate; actual occupancy must be admitted by the host."""
+    """Static-FP8 GPT-OSS tiles; the host admits the compiled occupancy."""
+    tile_m, tile_n = (32, 512) if os.environ.get("MEGA_GPT_OSS_TILE_32X512") == "1" else (16, 256)
     return LaunchCfg(
         path="small",
-        g1=GemmCfg(tile_m=16, tile_n=256, tile_k=128, num_buffers=2),
-        g2=GemmCfg(tile_m=16, tile_n=256, tile_k=128, num_buffers=2),
+        g1=GemmCfg(tile_m=tile_m, tile_n=tile_n, tile_k=128, num_buffers=2),
+        g2=GemmCfg(tile_m=tile_m, tile_n=tile_n, tile_k=128, num_buffers=2),
         cta_per_cu=1, place_rpw=1, local_hist=True, dyn=True,
         ar=True, df0=True, df1=True, df2=True, b_first=True,
     )
