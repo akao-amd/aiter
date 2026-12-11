@@ -529,8 +529,20 @@ def moe_gemm_a8w4(
         reduction_n_matmul = 1
         apply_swiglu_reduction = False
         reduction_n_reduction = 1
-    # Pair BM16 routing blocks only for the measured c168 TP2 up projection
-    # (plus, with AITER_GPT_OSS_MOE_GENERAL fc1, the other gpt-oss decode FC1s).
+    # A full-width decode EP shard supplies the same BM16 metadata as TP.
+    # The caller's declared padding enables the respective fast paths.
+    ep_decode = (
+        M == 672 and routing_data.n_expts_tot == 64 and routing_data.n_expts_act == 4
+    )
+    ep_fc1 = ep_decode and (N, K, zero_padded_N) == (5888, 2944, 5760)
+    ep_fc2 = (
+        ep_decode
+        and (N, K, zero_padded_K) == (2880, 2944, 2880)
+        and scatter_indx is not None
+        and gate_valid is not None
+    )
+
+    # Pair BM16 routing blocks for the gpt-oss decode up projection.
     row_tile_factor = 1
     paired_shape = (M == 672 and N == 3072 and K == 2944) or (
         _MOE_GENERAL_FC1
@@ -544,7 +556,7 @@ def moe_gemm_a8w4(
         and config["persistent_iters"] <= 1
         and paired_shape
         and apply_swiglu_matmul
-        and routing_data.n_expts_tot == 128
+        and (routing_data.n_expts_tot == 128 or ep_fc1)
         and routing_data.n_expts_act == 4
         and config["num_ctas"] == 1
         and config["split_k"] == 1
@@ -762,7 +774,7 @@ def moe_gemm_a8w4(
         and get_arch() == "gfx1250"
         and block_m == 16
         and not apply_swiglu_matmul
-        and routing_data.n_expts_tot == 128
+        and ((routing_data.n_expts_tot == 128 and gate_valid is None) or ep_fc2)
         and routing_data.n_expts_act == 4
         and config["num_ctas"] == 1
         and config["persistent_iters"] == 1
@@ -780,7 +792,6 @@ def moe_gemm_a8w4(
         and out_dtype == torch.bfloat16
         and gather_indx is None
         and ep_scatter is None
-        and gate_valid is None
         and x_static_scale is not None
         and quant_static_scale is None
     ):
@@ -939,10 +950,10 @@ def moe_gemm_a8w4(
                 and get_arch() == "gfx1250"
                 and zero_pad_n
                 and M == 672
-                and N == 3072
+                and (N == 3072 or ep_fc1)
                 and K == 2944
                 and apply_swiglu_matmul
-                and routing_data.n_expts_tot == 128
+                and (routing_data.n_expts_tot == 128 or ep_fc1)
                 and routing_data.n_expts_act == 4
                 and config["num_ctas"] == 1
                 and config["xcd_swizzle"] == 1

@@ -54,7 +54,7 @@ def dims(inter):
     return inter_g, inter_pad
 
 
-def make_weights(seed, inter, device="cuda"):
+def make_weights(seed, inter, device="cuda", *, experts=128):
     """SGLang FlyDSL-layout storage with the gluon cut: FC1 [E, 2*I_pad, 3072] cut
     to N = 2*I_g (live 2*I rows first), FC2 [E, 3072, I_pad] cut to N = 2880 (live
     K = I). Zero padding as the loader leaves it."""
@@ -66,19 +66,19 @@ def make_weights(seed, inter, device="cuda"):
         (3072, inter_pad, 2880, inter, 2880),
     ):
         raw = torch.randint(
-            0, 256, (128, n, k // 2), dtype=torch.uint8, device=device, generator=gen
+            0, 256, (experts, n, k // 2), dtype=torch.uint8, device=device, generator=gen
         )
         raw[:, live_n:, :] = 0
         raw[:, :, live_k // 2 :] = 0
         scale = torch.randint(
-            120, 125, (128, n, k // 32), dtype=torch.uint8, device=device, generator=gen
+            120, 125, (experts, n, k // 32), dtype=torch.uint8, device=device, generator=gen
         )
         bias = (
-            torch.randn((128, n), dtype=torch.float32, device=device, generator=gen)
+            torch.randn((experts, n), dtype=torch.float32, device=device, generator=gen)
             * 0.01
         )
         bias[:, live_n:] = 0
-        w = moe_weight_decode_view(moe_shuffle_weight(raw.contiguous(), 128))
+        w = moe_weight_decode_view(moe_shuffle_weight(raw.contiguous(), experts))
         del raw
         s, scale_layout = shuffle_scale_moe(
             scale.transpose(-1, -2), scale_kwidth=4, return_layout=True
@@ -265,3 +265,84 @@ def test_moe_general_env_parse():
     assert mod._parse_moe_general("1") == (True, True)
     with pytest.raises(ValueError):
         mod._parse_moe_general("fc3")
+
+
+def test_moe_general_ep_masked_replay(monkeypatch):
+    if get_arch() != "gfx1250":
+        pytest.skip("gfx1250 only")
+    mod = load_module(monkeypatch)
+    routing = importlib.import_module("aiter.ops.triton.moe.moe_routing.routing")
+    batch, topk, experts, block_m = 168, 4, 64, 16
+    n_gates = batch * topk
+    device = "cuda"
+    row = torch.arange(batch, dtype=torch.int32, device=device)
+    ids = torch.stack((row * 0, 16 + row % 16, 64 + row % 16, 96 + row % 16), dim=1)
+    # A paired dense tile, many sparse tiles, and tokens with no local routes.
+    ids[-7:, 0] = 120
+    ids[-7:, 1] += 64
+    gen = torch.Generator(device=device).manual_seed(9413)
+    gates = torch.randn((batch, topk), dtype=torch.float32, device=device, generator=gen)
+    gates = gates.softmax(dim=1)
+    expert_map = torch.full((129,), -1, dtype=torch.int32, device=device)
+    expert_map[:experts] = torch.arange(experts, dtype=torch.int32, device=device)
+    live = torch.full((1,), batch, dtype=torch.int32, device=device)
+    buffers = routing._compute_expt_data_internal(experts, n_gates, block_m, ids.device)
+    hist, gather, scatter, gammas, valid, _ = routing.ep_sort_routing(
+        gates, ids, expert_map, experts, live, batch, topk, n_gates, buffers
+    )
+    hist = hist[:experts]
+    rd = routing.RoutingData(
+        block_m, gammas, hist, experts, topk, routing.ExptData(hist, *buffers[:3])
+    )
+    local_rows = int(hist.sum().item())
+    hidden = torch.randn((batch, 2944), dtype=torch.float32, device=device, generator=gen)
+    hidden[:, 2880:] = 0
+    scale = torch.full((), 0.03125, dtype=torch.float32, device=device)
+    source = (gather.long() // topk).clamp(0, batch - 1)
+    x = (hidden[source] * 0.1 / scale).to(torch.float8_e4m3fn)
+    inputs = x, scale, rd, scatter
+    weights = make_weights(61, 2880, experts=experts)
+
+    def fc1(declare):
+        return up(
+            lambda *a, **kw: mod.moe_gemm_a8w4(*a, zero_padded_N=declare, **kw),
+            inputs,
+            weights,
+        )
+
+    def fc2(mid, declare):
+        return down(
+            lambda *a, **kw: mod.moe_gemm_a8w4(
+                *a, zero_padded_K=declare, gate_valid=valid, **kw
+            ),
+            mid,
+            inputs,
+            weights,
+            True,
+        )
+
+    try:
+        monkeypatch.setattr(mod, "_MOE_GENERAL_FC1", True)
+        monkeypatch.setattr(mod, "_MOE_GENERAL_FC2", True)
+        monkeypatch.setattr(mod, "_GPT_OSS_FC1_EPILOGUE_ROW8", True)
+        ref_mid = fc1(None)
+        ref_out = fc2(ref_mid, None)
+        assert bool(ref_out[:-7].abs().sum() > 0)
+        assert bool((ref_out[-7:] == 0).all())
+        mid = fc1(5760)
+        out = fc2(mid, 2880)
+        assert_exact(mid[:local_rows], ref_mid[:local_rows])
+        assert_exact(out, ref_out)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            mid = fc1(5760)
+            out = fc2(mid, 2880)
+        mid.view(torch.uint8).fill_(0x7F)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert_exact(mid[:local_rows], ref_mid[:local_rows])
+        assert_exact(out, ref_out)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(mod)
