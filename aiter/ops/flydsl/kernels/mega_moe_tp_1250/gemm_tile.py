@@ -32,7 +32,15 @@ from ..gemm_common_gfx1250 import (
     workgroup_barrier,
 )
 from ..kernels_common import ceildiv
-from .device import acq_agent, acq_wg, ld_f32, ld_i32, spin_agent, static_div, static_recip
+from .device import (
+    acq_agent,
+    acq_wg,
+    ld_f32,
+    ld_i32,
+    spin_agent,
+    static_fp8_scaled_value,
+    static_recip,
+)
 from ..mega_moe_gfx1250.tdm_gather_shim import (
     make_tensor_gather_descriptor,
     tensor_store_gather,
@@ -1945,7 +1953,10 @@ def make_gemm_a8w4_tdm_task(
                             if const_expr(static_fp8):
                                 output_scale = ld_f32(fx.ptrtoint(arg_output_scale))
                                 output_recip = static_recip(output_scale)
-                                all_vals = [static_div(value, output_scale, output_recip) for value in all_vals]
+                                all_vals = [
+                                    static_fp8_scaled_value(value, output_scale, output_recip)
+                                    for value in all_vals
+                                ]
                                 scale_f32, e8m0_byte = fx.Float32(1.0), fx.Int8(127)
                             else:
                                 scale_f32, e8m0_byte = emit_amax_e8m0_native_scale(

@@ -459,7 +459,7 @@ def compile_mega_moe_tp_1250(
     if STATIC:
         name += f"_staticfp8_h{live_h}i{live_i}b{int(down_bias)}"
     TS = os.environ.get("MEGA_TS", "0") == "1"  # (experiment copy: also on the static path)
-    from .device import _STATIC_NOFORCE, _STATIC_NOACQ, _STATIC_FDIV, _STATIC_FP8SAT, set_fp8_saturate
+    from .device import _STATIC_NOFORCE, _STATIC_NOACQ, _STATIC_FDIV, _STATIC_FP8SAT
 
     # (experiment) MEGA_DOV: the static dispatch after megamoe_opt's dispatch-GEMM overlap
     # (AITER_LM_DISPATCH_OVERLAP): every token's FP8 row is quantized once, at kernel entry,
@@ -535,9 +535,8 @@ def compile_mega_moe_tp_1250(
         assert not UG and not DENSE and tp == 1
     if STATIC and _STATIC_FDIV:
         name += f"_fd{_STATIC_FDIV}"
-    FP8SAT = STATIC and _STATIC_FP8SAT
-    if FP8SAT:
-        name += "_sat"
+    if STATIC and _STATIC_FP8SAT:
+        name += "_satq"
     if STATIC and _STATIC_NOFORCE:
         name += "_nf"
     if STATIC and _STATIC_NOACQ:
@@ -797,8 +796,6 @@ def compile_mega_moe_tp_1250(
             off_xq8: fx.Int64,
             off_xs8: fx.Int64,
         ):
-            if fx.const_expr(FP8SAT):  # FP8 conversions saturate, as stock's (MODE.FP16_OVFL)
-                set_fp8_saturate()
             if fx.const_expr(IPF):  # this kernel's code into the I$ (ROCm/aiter#7827)
                 prefetch_kernel_code(NW)
             tid = fx.Int32(gpu.thread_id("x"))

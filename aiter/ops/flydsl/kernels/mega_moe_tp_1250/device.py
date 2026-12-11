@@ -481,24 +481,13 @@ def bf16x8_f32(v4):
 #    G1's output value / scale, as _compute_static_fp8_quant, by 2's sequence.
 _STATIC_FDIV = int(__import__("os").environ.get("MEGA_FDIV", "0"))
 
-# (experiment copy) MEGA_FP8SAT=1: MODE.FP16_OVFL set at the kernel's entry, as every Triton
-# kernel that casts to FP8 sets it (s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 23, 1), 1).
-# With it v_cvt_scalef32_pk8_fp8_f32 saturates a finite value past the FP8 range to +-448
-# (0x7e / 0xfe); without it the byte is 0x7f / 0xff (measured: every |x / scale| > 464),
-# which stock never produces for a finite quotient.
+# Clamp the inputs to the E4M3FN casts. Keep the wave's FP16_OVFL mode
+# unchanged so it cannot saturate a later FP32-to-BF16 conversion.
 _STATIC_FP8SAT = __import__("os").environ.get("MEGA_FP8SAT", "0") == "1"
-_HWREG_MODE_FP16_OVFL = 1 | (23 << 6)  # hwreg(HW_REG_MODE, 23, 1)
-
-
-def set_fp8_saturate():
-    from flydsl._mlir.dialects import llvm as _llvm
-
-    _llvm.call_intrinsic(None, "llvm.amdgcn.s.setreg",
-                         [fx.Int32(_HWREG_MODE_FP16_OVFL).ir_value(), fx.Int32(1).ir_value()], [], [])
 
 
 def static_recip(scale, rows=False):
-    """What static_div takes for a scale: divided once (None: it divides).
+    """Reciprocal prepared for static_fp8_scaled_value (None: use division).
     rows: the input rows' quant (not G1's output)."""
     if _STATIC_FDIV == 1:
         return fx.Float64(1.0) / fx.Float32(scale).to(fx.Float64)
@@ -509,21 +498,27 @@ def static_recip(scale, rows=False):
     return None
 
 
-def static_div(value, scale, recip, rows=False):
+def static_fp8_scaled_value(value, scale, recip, rows=False):
+    """Scale a static FP8 activation before its E4M3FN conversion."""
     if _STATIC_FDIV == 1:
-        return (fx.Float32(value).to(fx.Float64) * recip).to(fx.Float32)
-    if _STATIC_FDIV == 3 and rows:
-        return fx.Float32(value) * recip
-    if _STATIC_FDIV in (2, 3):
+        q = (fx.Float32(value).to(fx.Float64) * recip).to(fx.Float32)
+    elif _STATIC_FDIV == 3 and rows:
+        q = fx.Float32(value) * recip
+    elif _STATIC_FDIV in (2, 3):
         x = fx.Float32(value)
         z, neg = recip
         q = x * z
         for _ in range_constexpr(2):
             r = fx.Float32(fx.math.fma(neg, q, x))
             q = fx.Float32(fx.math.fma(r, z, q))
-        return fx.Float32(fx.math.copysign(q, x))
-    return value / scale
-
+        q = fx.Float32(fx.math.copysign(q, x))
+    else:
+        q = value / scale
+    if _STATIC_FP8SAT:
+        # NaN-propagating extrema keep NaNs in the FP8 conversion path.
+        limit = fx.Float32(448.0)
+        q = fx.max(-limit, fx.min(q, limit))
+    return q
 
 def quant_static_fp8_block32(v4s, scale, recip=None):
     """E4M3FN bits with the original scalar division and no block-scale estimate."""
@@ -531,7 +526,10 @@ def quant_static_fp8_block32(v4s, scale, recip=None):
     if recip is None:
         recip = static_recip(scale, rows=True)
     for v in v4s:
-        vals = [static_div(value, scale, recip, rows=True) for value in bf16x8_f32(v)]
+        vals = [
+            static_fp8_scaled_value(value, scale, recip, rows=True)
+            for value in bf16x8_f32(v)
+        ]
         packed = fx.Vector(rocdl.cvt_scalef32_pk8_fp8_f32(
             T.vec(2, T.i32),
             fx.Vector.from_elements(vals, fx.Float32).ir_value(),
