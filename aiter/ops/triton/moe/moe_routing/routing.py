@@ -15,6 +15,8 @@ from aiter.ops.triton.moe.moe_routing.topk import grouped_topk
 from aiter.ops.triton.utils._triton.arch_info import get_arch, is_tdm_avail
 from aiter.ops.triton.utils.moe_config_utils import get_moe_dispatch
 
+_GPT_OSS_FUSED_ROUTING = os.environ.get("AITER_GPT_OSS_FUSED_ROUTING", "0") == "1"
+
 # HERD (Hot-Expert Routing for Decode): when AITER_TRITON_USE_HERD is set, the flat-topk
 # path uses fused min-unique routing (top-(k+1) -> drop least-batch-popular -> keep-k)
 # for batch sizes in [MIN_M (default 16), MAX_M (default 128)]. Unset, or outside that
@@ -160,7 +162,17 @@ def sort_tokens(expt_scal, expt_indx, n_expts_tot, bitmatrix, block_m, HIST_BLOC
     )
 
 
-def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, config):
+def sort_tokens_decode(
+    expt_scal,
+    expt_indx,
+    bitmatrix,
+    block_m,
+    config,
+    *,
+    expert_map=None,
+    gate_valid=None,
+    num_local_experts=None,
+):
     """Sort top4 decode gates for 128 experts in stable token order.
 
     This path uses the configured token range and BM16 expert tiles. It returns the
@@ -174,14 +186,16 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, config):
     n_expts = 128
     n_gates = n_tokens * topk
     device = expt_scal.device
-    hist = torch.empty(n_expts, dtype=torch.int32, device=device)
-    indices = torch.empty((2, n_gates), dtype=torch.uint16, device=device)
+    n_local = num_local_experts if expert_map is not None else n_expts
+    hist = torch.empty(n_local, dtype=torch.int32, device=device)
+    index_dtype = torch.int32 if expert_map is not None else torch.uint16
+    indices = torch.empty((2, n_gates), dtype=index_dtype, device=device)
     gather, scatter = indices.unbind(0)
     weights = torch.empty(n_gates, dtype=expt_scal.dtype, device=device)
     raw, padded, block_map, _, _, _ = _compute_expt_data_internal(
-        n_expts, n_gates, block_m, device
+        n_local, n_gates, block_m, device
     )
-    _combined_routing_decode[(n_expts,)](
+    _combined_routing_decode[(n_local,)](
         gather,
         scatter,
         weights,
@@ -202,6 +216,9 @@ def sort_tokens_decode(expt_scal, expt_indx, bitmatrix, block_m, config):
         TOPK=topk,
         BLOCK_M=block_m,
         BLOCK_MAP=triton.next_power_of_2(block_map.numel()),
+        ExpertMap=expert_map,
+        GateValid=gate_valid,
+        EP_EXPERTS=n_local if expert_map is not None else 0,
         **config,
     )
     return hist, gather, scatter, weights, raw, padded, block_map
@@ -513,6 +530,74 @@ def routing(
         topk_ids=expt_indx,
     )
     return routing_data, topk_indx, gate_indx
+
+
+def routing_gpt_oss_ep_decode(
+    logits: torch.Tensor,
+    topk: int,
+    expert_map: torch.Tensor,
+    num_local_experts: int,
+):
+    """Return local routing for renormalized GPT-OSS EP2 or None to fall back.
+
+    Supports gfx1250, 17–256 BF16 rows, 128 global experts and top-4.
+    The int32 map assigns each local id in [0, 64) to one global expert,
+    with -1 for non-local experts and a trailing sentinel. Returns
+    (RoutingData, gather, scatter, gate_valid) for the local MoE.
+    """
+    if (
+        not _GPT_OSS_FUSED_ROUTING
+        or logits.ndim != 2
+        or not 17 <= logits.shape[0] <= 256
+        or logits.shape[1] != 128
+        or logits.dtype != torch.bfloat16
+        or logits.stride(1) != 1
+        or topk != 4
+        or num_local_experts != 64
+        or expert_map.shape != (129,)
+        or expert_map.dtype != torch.int32
+        or not expert_map.is_contiguous()
+        or expert_map.device != logits.device
+        or logits.device.type != "cuda"
+        or get_arch() != "gfx1250"
+    ):
+        return None
+    decode_config = get_moe_dispatch("MOE-ROUTING-DECODE", get_arch(), "triton").get(
+        "sort"
+    )
+    if not (
+        decode_config
+        and decode_config["MIN_TOKENS"] <= logits.shape[0] <= decode_config["MAX_TOKENS"]
+    ):
+        return None
+
+    from aiter.ops.triton.moe.moe_routing.topk import topk as compute_topk
+
+    expt_scal, expt_indx, bitmatrix = compute_topk(logits, topk, _gpt_oss_ep=True)
+    block_m = 16
+    gate_valid = torch.empty(
+        logits.shape[0] * topk, dtype=torch.int32, device=logits.device
+    )
+    hist, gather, scatter, weights, raw, padded, block_map = sort_tokens_decode(
+        expt_scal,
+        expt_indx,
+        bitmatrix,
+        block_m,
+        decode_config,
+        expert_map=expert_map,
+        gate_valid=gate_valid,
+        num_local_experts=num_local_experts,
+    )
+    routing_data = RoutingData(
+        block_m,
+        weights,
+        hist,
+        num_local_experts,
+        topk,
+        ExptData(hist, raw, padded, block_map),
+        topk_ids=expt_indx,
+    )
+    return routing_data, gather, scatter, gate_valid
 
 
 def routing_from_hash(

@@ -1,5 +1,6 @@
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from aiter.ops.triton.utils._triton.kernel_repr import make_kernel_repr
 
@@ -163,6 +164,42 @@ def streaming_topk(
     return y_values, y_indices
 
 
+
+@triton.jit
+def _gpt_oss_ep_top4(X, stride_xm, offs_m, mask_m):
+    experts = tl.arange(0, 128)[None, :]
+    logits_ptr = X + offs_m[:, None] * stride_xm
+    logits = tl.load(logits_ptr + experts, mask=mask_m, other=0)
+    bits = logits.to(tl.uint16, bitcast=True)
+    # PyTorch's ROCm small-slice topk selects ties in input order.
+    bits = tl.where(logits == 0, 0, bits).to(tl.uint16)
+    keys = fpval_to_key(bits).to(tl.uint32)
+    keys = tl.where(logits != logits, 0xFFFF, keys)
+    picked = tl.topk((keys << 7) | (127 - experts).to(tl.uint32), 4, dim=1)
+    ids = (127 - (picked & 127)).to(tl.int32)
+    values = tl.load(logits_ptr + ids, mask=mask_m, other=0).to(tl.float32)
+
+    # sorted=True applies PyTorch's unstable 32-slot bitonic sort to the
+    # four selected values. Reproduce its permutations of tied slots.
+    slots = tl.arange(0, 4)[None, :]
+    v0 = tl.gather(values, tl.full((1, 1), 0, tl.int32), 1)
+    v1 = tl.gather(values, tl.full((1, 1), 1, tl.int32), 1)
+    v2 = tl.gather(values, tl.full((1, 1), 2, tl.int32), 1)
+    v3 = tl.gather(values, tl.full((1, 1), 3, tl.int32), 1)
+    head_tie = (v0 == v1) | ((v0 != v0) & (v1 != v1))
+    mid_tie = (v1 == v2) | ((v1 != v1) & (v2 != v2))
+    tail_tie = (v2 == v3) | ((v2 != v2) & (v3 != v3))
+    order = tl.where(head_tie & (slots < 2), 1 - slots, slots)
+    order = tl.where(head_tie & mid_tie & ~tail_tie & (slots < 3), 2 - slots, order)
+    order = tl.where(
+        ~head_tie & mid_tie & ~tail_tie & ((slots == 1) | (slots == 2)), 3 - slots, order
+    )
+    order = tl.where(
+        ~head_tie & mid_tie & tail_tie & (slots > 0), tl.where(slots == 1, 3, slots - 1), order
+    )
+    return tl.gather(values, order, 1), tl.gather(ids, order, 1)
+
+
 _topk_repr = make_kernel_repr(
     "_topk",
     [
@@ -214,6 +251,7 @@ def _topk(
     ROUTED_SCALING: tl.constexpr = 1.0,
     Pop=None,  # optional [n_expts_tot] int32 popularity (pre-zeroed)
     WRITE_POP: tl.constexpr = False,  # atomic-accumulate popularity here
+    GPT_OSS_EP: tl.constexpr = False,
 ):
     # Backward-compat sanity. APPLY_SOFTMAX = post-selection softmax over the
     # K selected logits (legacy behavior). It only makes sense when no
@@ -246,20 +284,25 @@ def _topk(
     offs_m = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_y_n = tl.arange(0, N_EXPTS_ACT_PAD)
     mask_m = offs_m[:, None] < n_rows
-    y_values, y_indices = streaming_topk(
-        X,
-        stride_xm,
-        n_expts_tot,
-        offs_m,
-        mask_m,
-        N_EXPTS_PAD,
-        N_EXPTS_ACT,
-        N_EXPTS_ACT_PAD,
-        BLOCK_N,
-        Bias=Bias,
-        SCORE_MODE=SCORE_MODE,
-        HAS_BIAS=HAS_BIAS,
-    )
+    if GPT_OSS_EP:
+        tl.static_assert(BLOCK_M == 1 and BLOCK_N == 128 and N_EXPTS_ACT == 4)
+        tl.static_assert(x_dtype == tl.bfloat16 and APPLY_SOFTMAX)
+        y_values, y_indices = _gpt_oss_ep_top4(X, stride_xm, offs_m, mask_m)
+    else:
+        y_values, y_indices = streaming_topk(
+            X,
+            stride_xm,
+            n_expts_tot,
+            offs_m,
+            mask_m,
+            N_EXPTS_PAD,
+            N_EXPTS_ACT,
+            N_EXPTS_ACT_PAD,
+            BLOCK_N,
+            Bias=Bias,
+            SCORE_MODE=SCORE_MODE,
+            HAS_BIAS=HAS_BIAS,
+        )
 
     # Real-entry mask: padded (sentinel) entries are flagged by
     # y_indices == N_EXPTS_PAD inside streaming_topk and have y_values = -inf.
@@ -281,7 +324,14 @@ def _topk(
         y_values = tl.where(real_mask, y_unbiased, 0.0).to(x_dtype)
 
     # normalize selected values
-    if APPLY_SOFTMAX:
+    if GPT_OSS_EP:
+        # Match the FP32 WarpSoftmax exp, XOR reduction order and division.
+        exp = libdevice.exp(y_values - tl.max(y_values, 1, keep_dims=True))
+        slots = tl.arange(0, 4)[None, :]
+        sums = exp + tl.gather(exp, slots ^ 2, 1)
+        denom = sums + tl.gather(sums, slots ^ 1, 1)
+        y_values = tl.div_rn(exp, denom)
+    elif APPLY_SOFTMAX:
         y_values = tl.softmax(y_values.to(tl.float32), dim=1, keep_dims=True).to(
             x_dtype
         )

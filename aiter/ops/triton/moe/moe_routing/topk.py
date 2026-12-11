@@ -176,6 +176,8 @@ def topk(
     renorm: bool = False,
     routed_scaling_factor: float = 1.0,
     pop_out=None,
+    *,
+    _gpt_oss_ep: bool = False,
 ):
     # if `pop_out` (a pre-zeroed [n_expts_tot] int32 tensor) is given,
     # _topk atomic-accumulates per-expert popularity into it. Default (None) unchanged.
@@ -228,7 +230,8 @@ def topk(
     dev = x.device
     # scratchpad tensors
     # NOTE: these are not returned
-    y_vals = torch.empty((n_rows, k), dtype=x.dtype, device=dev)
+    weights_dtype = torch.float32 if _gpt_oss_ep else x.dtype
+    y_vals = torch.empty((n_rows, k), dtype=weights_dtype, device=dev)
     y_indx = torch.empty((n_rows, k), dtype=torch.int16, device=dev)
     # Triton's tl.topk fails to compile for k=1 (log_k=0 reduces the hypercube
     # to a 0-D tensor; the final reshape hits dtype.numel). Pad to ≥ 2 — the
@@ -286,6 +289,7 @@ def topk(
         ROUTED_SCALING=routed_scaling_factor,
         Pop=pop_out,
         WRITE_POP=pop_out is not None,
+        GPT_OSS_EP=_gpt_oss_ep,
     )
     bitmatrix_shape = [n_rows, n_cols_words * 32]
     bitmatrix = Bitmatrix(
