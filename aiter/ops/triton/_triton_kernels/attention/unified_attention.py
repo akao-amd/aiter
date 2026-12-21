@@ -950,6 +950,8 @@ def store_partial(
         + segm_idx
     )
     row_mask = query_mask_0 & query_mask_1
+    # a row with no visible key here must not set the row max in reduce_segments
+    M = tl.where(L > 0.0, M, float("-inf"))
     tl.store(segm_max_ptr + segm_offset, M, mask=row_mask)
     tl.store(segm_expsum_ptr + segm_offset, L, mask=row_mask)
 
