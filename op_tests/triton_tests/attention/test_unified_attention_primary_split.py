@@ -63,6 +63,15 @@ def choose(p, *, backend="gluon", use_gluon_3d=False, tile=64, segments=4):
     return ua._gfx1250_primary_decode_split(p, backend, use_gluon_3d, tile, segments)
 
 
+def test_output_scale_takes_primary_split(monkeypatch):
+    monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
+    monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
+    monkeypatch.setattr(ua, "_UA_PRIMARY_DECODE_SPLIT", True)
+    p = params()
+    p.output_scale = object()
+    assert choose(p) == 2
+
+
 def test_default_off_and_primary_shape(monkeypatch):
     monkeypatch.setattr(ua, "DEVICE_ARCH", "gfx1250")
     monkeypatch.setattr(arch_info, "get_arch", lambda: "gfx1250")
@@ -94,7 +103,6 @@ def test_default_off_and_primary_shape(monkeypatch):
         ("use_alibi_slopes", True),
         ("use_qq_bias", True),
         ("bidirectional_query_block", True),
-        ("output_scale", object()),
         ("q_dtype", torch.bfloat16),
         ("kv_cache_dtype", torch.bfloat16),
         ("v_cache_dtype", torch.bfloat16),

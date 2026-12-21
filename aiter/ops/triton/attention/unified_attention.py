@@ -1506,7 +1506,12 @@ def _unified_attention_2d_triton(params: _UAParams):
 
 
 def _decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) -> bool:
-    """Check the input limits of the two-head constexpr mode."""
+    """Check the input limits of the two-head constexpr mode.
+
+    An output scale / FP8 output is fine: the mode runs only with num_segments > 1,
+    so it writes FP32 split partials, and the segment reduce applies output_scale
+    and the FP8 clamp.
+    """
     k, v = params.k, params.v
     return (
         params.all_decode
@@ -1523,7 +1528,6 @@ def _decode_2h_supported(params: _UAParams, tile_size: int, num_segments: int) -
         and not params.use_alibi_slopes
         and not params.use_qq_bias
         and not params.bidirectional_query_block
-        and params.output_scale is None
         and params.kv_cache_dtype == params.v_cache_dtype == e4m3_dtype
         and params.q.stride(-1) == 1
         and k.shape == v.shape
