@@ -1195,7 +1195,7 @@ def kernel_unified_attention(
             return
 
     if PACK_TWO_KV_HEADS:
-        attention_decode_2h(
+        _attention_decode_2h(
             cfg,
             segm_output_ptr,
             segm_max_ptr,
@@ -1440,7 +1440,7 @@ def _decode_2h_accumulate(
 
 
 @triton.jit
-def attention_decode_2h(
+def _attention_decode_2h(
     cfg,
     segm_output_ptr,
     segm_max_ptr,
