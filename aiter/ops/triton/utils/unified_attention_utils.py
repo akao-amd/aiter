@@ -56,7 +56,14 @@ from aiter.ops.triton.utils.config_utils import (
 from aiter.ops.triton.utils.types import e4m3_dtype
 
 _CONFIG_NAME = "UNIFIED-ATTENTION"
-_OPS = ("attn_2d", "attn_2d_deterministic", "attn_3d", "reduce", "kv_split", "attn_decode_2h")
+_OPS = (
+    "attn_2d",
+    "attn_2d_deterministic",
+    "attn_3d",
+    "reduce",
+    "kv_split",
+    "attn_decode_2h",
+)
 
 # Groups of RDNA GPUs have similar hardware. Use the same config file until further investigation shows they diverge.
 _ARCH_ALIAS = {
@@ -370,11 +377,7 @@ def _load(op: str, backend, arch: str | None) -> tuple:
 def has_unified_attention_config(
     op: str, backend: str = "triton", arch: str | None = None
 ) -> bool:
-    """Return True if the arch's DEFAULT.json has a section for op.
-
-    A producer with its own table (attn_decode_2h) is taken only on an arch that
-    ships that table, so opting an arch in or out is a config change, not a code one.
-    """
+    """Return whether the arch opts into this mode through its config section."""
     if arch is None:
         arch = arch_info.get_arch()
     cfg_dir = resolve_config_dir(
