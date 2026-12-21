@@ -239,7 +239,7 @@
     },
     "D_LEQ_64.DT_fp8_fp8.BS_EQ_64.Q_LEQ_1": {
       "MIN_SEGMENTS": 4,
-      "SEGMENTS_PER_CU": 16,
+      "SEGMENTS_PER_CU": 4,
       "TILE_SIZE_MIN": 1,
       "TILE_SIZE_MAX": 4096
     },
