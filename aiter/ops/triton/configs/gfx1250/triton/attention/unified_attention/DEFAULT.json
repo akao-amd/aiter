@@ -9,8 +9,7 @@
       "D",
       "SHUF",
       "DT",
-      "BS",
-      "Q"
+      "BS"
     ],
     "reduce": [
       "D",
@@ -161,12 +160,6 @@
       "BLOCK_M": 16,
       "num_warps": 1,
       "num_stages": 2,
-      "waves_per_eu": 2
-    },
-    "D_LEQ_64.DT_fp8_fp8.BS_EQ_64.Q_LEQ_1": {
-      "BLOCK_M": 16,
-      "num_warps": 1,
-      "num_stages": 4,
       "waves_per_eu": 2
     },
     "any": {
